@@ -425,26 +425,67 @@ export class GameRoomDO extends DurableObject<Env> {
     }
   }
 
-  async sendCharPickerPm(userId: number, chatId?: number): Promise<void> {
+  async sendCharPickerPm(userId: number, chatId?: number, section: string = 'canon', page = 0): Promise<void> {
+    const SECTIONS: Record<string, { title: string; emoji: string }> = {
+      canon: { title: 'Канон', emoji: '🩸' },
+      asunaro: { title: 'ASUNARO', emoji: '🔪' },
+      extra: { title: 'Дополнительные', emoji: '✨' },
+      meme: { title: 'Мемы / Куклы', emoji: '🎭' },
+    };
+
+    const current = SECTIONS[section] ? section : 'canon';
+    const list = CHARACTERS.filter((c) => c.section === current);
+
+    const PER_PAGE = 8;
+    const totalPages = Math.max(1, Math.ceil(list.length / PER_PAGE));
+    const safePage = Math.max(0, Math.min(page, totalPages - 1));
+    const slice = list.slice(safePage * PER_PAGE, safePage * PER_PAGE + PER_PAGE);
+
     const buttons: InlineButton[][] = [];
-    for (let i = 0; i < CHARACTERS.length; i += 2) {
+
+    // Кнопки разделов
+    buttons.push([
+      { text: (current === 'canon' ? '• ' : '') + '🩸 Канон', callback_data: `charsec:${chatId || 0}:canon:0` },
+      { text: (current === 'asunaro' ? '• ' : '') + '🔪 ASUNARO', callback_data: `charsec:${chatId || 0}:asunaro:0` },
+    ]);
+    buttons.push([
+      { text: (current === 'extra' ? '• ' : '') + '✨ Доп.', callback_data: `charsec:${chatId || 0}:extra:0` },
+      { text: (current === 'meme' ? '• ' : '') + '🎭 Мемы', callback_data: `charsec:${chatId || 0}:meme:0` },
+    ]);
+
+    // Персонажи
+    for (let i = 0; i < slice.length; i += 2) {
       const row: InlineButton[] = [];
-      for (const ch of CHARACTERS.slice(i, i + 2)) {
+      for (const ch of slice.slice(i, i + 2)) {
         row.push({
           text: `${ch.emoji} ${ch.name}`,
-          callback_data: `setchar:${chatId || 0}:${ch.id}`,
+          callback_data: `setchar:\( {chatId || 0}: \){ch.id}`,
         });
       }
       buttons.push(row);
     }
-    await sendMsg(
-      this.env.BOT_TOKEN,
-      userId,
-      '🎭 <b>Выбор персонажа YTTD</b>\nНажмите на персонажа, чтобы закрепить его за собой:',
-      buttons
-    );
-  }
 
+    // Навигация по страницам
+    if (totalPages > 1) {
+      const nav: InlineButton[] = [];
+      if (safePage > 0) {
+        nav.push({ text: '⬅️', callback_data: `charsec:\( {chatId || 0}: \){current}:${safePage - 1}` });
+      }
+      nav.push({ text: `\( {safePage + 1}/ \){totalPages}`, callback_data: 'noop' });
+      if (safePage < totalPages - 1) {
+        nav.push({ text: '➡️', callback_data: `charsec:\( {chatId || 0}: \){current}:${safePage + 1}` });
+      }
+      buttons.push(nav);
+    }
+
+    const text =
+      `🎭 <b>Выбор персонажа</b>\n` +
+      `\( {SECTIONS[current].emoji} <b> \){SECTIONS[current].title}</b> · стр. \( {safePage + 1}/ \){totalPages}\n\n` +
+      `Нажми на персонажа:`;
+
+    await sendMsg(this.env.BOT_TOKEN, userId, text, buttons);
+  }
+  
   async setPlayerCharInLobby(userId: number, charId: string): Promise<string> {
     const state = await this.getState();
     const ch = getChar(charId);
