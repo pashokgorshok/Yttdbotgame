@@ -8,6 +8,7 @@ import {
   isTgChatAdmin,
   sendMsg,
   tgCall,
+  deleteMsg,
 } from './telegram';
 import {
   handleAdminCallback,
