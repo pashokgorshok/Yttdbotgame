@@ -63,6 +63,7 @@ export interface CharacterInfo {
   id: string;
   name: string;
   emoji: string;
+  section: 'canon' | 'asunaro' | 'extra' | 'meme';
 }
 
 export interface Player {
