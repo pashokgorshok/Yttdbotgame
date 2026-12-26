@@ -201,12 +201,25 @@ async function handleUpdate(env: Env, update: TgUpdate): Promise<void> {
 
   // --- ГРУППОВЫЕ ЧАТЫ (ФЛУДЫ) ---
   if (msg.chat.type === 'group' || msg.chat.type === 'supergroup') {
-    if (!text.startsWith('/')) return;
-    const cmd = text.split(/[@\s]/)[0].toLowerCase();
     const chatId = msg.chat.id;
-    const chatTitle = msg.chat.title || 'Флуд по YTTD';
     const room = env.GAME_ROOM.get(env.GAME_ROOM.idFromName(`chat:${chatId}`));
 
+    // Ограничение чата: ночь — все молчат, мёртвые — молчат всегда во время игры
+    // Админы чата и бот-админы могут писать
+    const muteReason = await room.getMuteReason(msg.from.id);
+    if (muteReason) {
+      const isBotAdm = await global.isAdmin(msg.from.id);
+      const isChatAdm = await isTgChatAdmin(env.BOT_TOKEN, chatId, msg.from.id);
+      if (!isBotAdm && !isChatAdm) {
+        await deleteMsg(env.BOT_TOKEN, chatId, msg.message_id);
+        return;
+      }
+    }
+
+    if (!text.startsWith('/')) return;
+
+    const cmd = text.split(/[@\s]/)[0].toLowerCase();
+    const chatTitle = msg.chat.title || 'Флуд по YTTD';
     if (cmd === '/newgame' || cmd === '/game' || cmd === '/yttd') {
       await room.openLobby(chatId, chatTitle, msg.from);
       return;
