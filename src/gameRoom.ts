@@ -505,6 +505,23 @@ export class GameRoomDO extends DurableObject<Env> {
     if (state.phase === 'vote') return this.resolveVote(state);
     return false;
   }
+  /** Проверка, нужно ли удалять сообщение пользователя */
+  async getMuteReason(userId: number): Promise<'night' | 'dead' | null> {
+    const state = await this.getState();
+    if (!state || state.phase === 'idle' || state.phase === 'lobby' || state.phase === 'finished') {
+      return null;
+    }
+    // Ночью молчат все
+    if (state.phase === 'night') {
+      return 'night';
+    }
+    // Днём и на голосовании молчат мёртвые
+    const player = state.players[String(userId)];
+    if (player && !player.alive) {
+      return 'dead';
+    }
+    return null;
+  }
 
   // --- Распределение ролей и Старт ---
   private assignRoles(count: number, mode: 'mafia' | 'classic'): RoleId[] {
