@@ -1,0 +1,239 @@
+import { DurableObject } from 'cloudflare:workers';
+import {
+  AdminSession,
+  BannedUser,
+  ChatRecord,
+  ChatSettings,
+  Env,
+  PlayerStat,
+  PmUserRecord,
+} from './types';
+import { tgCall, TgUser } from './telegram';
+import { DEFAULT_SETTINGS } from './yttdData';
+
+export class GlobalStoreDO extends DurableObject<Env> {
+  constructor(ctx: DurableObjectState, env: Env) {
+    super(ctx, env);
+  }
+
+  private async getMap<T>(key: string): Promise<Record<string, T>> {
+    return (await this.ctx.storage.get<Record<string, T>>(key)) || {};
+  }
+
+  async getBotUsername(): Promise<string> {
+    const cached = await this.ctx.storage.get<string>('botUsername');
+    if (cached) return cached;
+    const me = await tgCall<{ username: string }>(this.env.BOT_TOKEN, 'getMe');
+    if (me.ok && me.result?.username) {
+      await this.ctx.storage.put('botUsername', me.result.username);
+      return me.result.username;
+    }
+    return '';
+  }
+
+  // --- PM Users & Favorite Character ---
+  async registerPmUser(user: TgUser): Promise<void> {
+    const map = await this.getMap<PmUserRecord>('pmUsers');
+    const prev = map[String(user.id)];
+    map[String(user.id)] = {
+      id: user.id,
+      username: user.username,
+      firstName: user.first_name,
+      favoriteCharId: prev?.favoriteCharId,
+    };
+    await this.ctx.storage.put('pmUsers', map);
+  }
+
+  async isPmKnown(userId: number): Promise<boolean> {
+    const map = await this.getMap<PmUserRecord>('pmUsers');
+    return Boolean(map[String(userId)]);
+  }
+
+  async setFavoriteChar(userId: number, charId: string): Promise<void> {
+    const map = await this.getMap<PmUserRecord>('pmUsers');
+    const prev = map[String(userId)] || { id: userId, firstName: 'Игрок' };
+    prev.favoriteCharId = charId;
+    map[String(userId)] = prev;
+    await this.ctx.storage.put('pmUsers', map);
+  }
+
+  async getFavoriteChar(userId: number): Promise<string | undefined> {
+    const map = await this.getMap<PmUserRecord>('pmUsers');
+    return map[String(userId)]?.favoriteCharId;
+  }
+
+  // --- Admins (пароль yttdbotik) ---
+  async tryAuthAdmin(userId: number, input: string): Promise<boolean> {
+    const expected = (this.env.ADMIN_PASSWORD || 'yttdbotik').trim();
+    if (input.trim() !== expected) return false;
+    const admins = (await this.ctx.storage.get<number[]>('admins')) || [];
+    if (!admins.includes(userId)) {
+      admins.push(userId);
+      await this.ctx.storage.put('admins', admins);
+    }
+    return true;
+  }
+
+  async isAdmin(userId: number): Promise<boolean> {
+    const admins = (await this.ctx.storage.get<number[]>('admins')) || [];
+    return admins.includes(userId);
+  }
+
+  async logoutAdmin(userId: number): Promise<void> {
+    const admins = (await this.ctx.storage.get<number[]>('admins')) || [];
+    await this.ctx.storage.put(
+      'admins',
+      admins.filter((id) => id !== userId)
+    );
+    await this.setAdminSession(userId, {});
+  }
+
+  async getAdminSession(userId: number): Promise<AdminSession> {
+    const sessions = await this.getMap<AdminSession>('adminSessions');
+    return sessions[String(userId)] || {};
+  }
+
+  async setAdminSession(userId: number, session: AdminSession): Promise<void> {
+    const sessions = await this.getMap<AdminSession>('adminSessions');
+    sessions[String(userId)] = session;
+    await this.ctx.storage.put('adminSessions', sessions);
+  }
+
+  // --- Chats & Settings ---
+  async registerChat(chatId: number, title: string): Promise<ChatRecord> {
+    const chats = await this.getMap<ChatRecord>('chats');
+    const key = String(chatId);
+    const existing = chats[key];
+    const record: ChatRecord = existing
+      ? { ...existing, title: title || existing.title, lastActive: Date.now() }
+      : {
+          chatId,
+          title: title || `Chat ${chatId}`,
+          approved: true,
+          settings: { ...DEFAULT_SETTINGS },
+          gamesPlayed: 0,
+          lastActive: Date.now(),
+        };
+    chats[key] = record;
+    await this.ctx.storage.put('chats', chats);
+    return record;
+  }
+
+  async listChats(): Promise<ChatRecord[]> {
+    const chats = await this.getMap<ChatRecord>('chats');
+    return Object.values(chats).sort((a, b) => b.lastActive - a.lastActive);
+  }
+
+  async getChat(chatId: number): Promise<ChatRecord | null> {
+    const chats = await this.getMap<ChatRecord>('chats');
+    return chats[String(chatId)] || null;
+  }
+
+  async getChatSettings(chatId: number): Promise<ChatSettings> {
+    const chat = await this.getChat(chatId);
+    return chat ? { ...DEFAULT_SETTINGS, ...chat.settings } : { ...DEFAULT_SETTINGS };
+  }
+
+  async updateChatSettings(chatId: number, patch: Partial<ChatSettings>): Promise<ChatSettings> {
+    const chats = await this.getMap<ChatRecord>('chats');
+    const key = String(chatId);
+    if (!chats[key]) {
+      await this.registerChat(chatId, `Chat ${chatId}`);
+      return this.updateChatSettings(chatId, patch);
+    }
+    chats[key].settings = { ...DEFAULT_SETTINGS, ...chats[key].settings, ...patch };
+    await this.ctx.storage.put('chats', chats);
+    return chats[key].settings;
+  }
+
+  async toggleChatApproved(chatId: number): Promise<boolean> {
+    const chats = await this.getMap<ChatRecord>('chats');
+    const rec = chats[String(chatId)];
+    if (!rec) return false;
+    rec.approved = !rec.approved;
+    await this.ctx.storage.put('chats', chats);
+    return rec.approved;
+  }
+
+  async getWhitelistOnly(): Promise<boolean> {
+    return Boolean(await this.ctx.storage.get<boolean>('whitelistOnly'));
+  }
+
+  async setWhitelistOnly(val: boolean): Promise<void> {
+    await this.ctx.storage.put('whitelistOnly', val);
+  }
+
+  async isChatAllowed(chatId: number): Promise<boolean> {
+    const wl = await this.getWhitelistOnly();
+    if (!wl) return true;
+    const chat = await this.getChat(chatId);
+    return Boolean(chat?.approved);
+  }
+
+  // --- Banlist ---
+  async banUser(userId: number, name?: string, reason?: string): Promise<void> {
+    const bans = await this.getMap<BannedUser>('bans');
+    bans[String(userId)] = { id: userId, name, reason, bannedAt: Date.now() };
+    await this.ctx.storage.put('bans', bans);
+  }
+
+  async unbanUser(userId: number): Promise<boolean> {
+    const bans = await this.getMap<BannedUser>('bans');
+    if (!bans[String(userId)]) return false;
+    delete bans[String(userId)];
+    await this.ctx.storage.put('bans', bans);
+    return true;
+  }
+
+  async isBanned(userId: number): Promise<boolean> {
+    const bans = await this.getMap<BannedUser>('bans');
+    return Boolean(bans[String(userId)]);
+  }
+
+  async listBanned(): Promise<BannedUser[]> {
+    const bans = await this.getMap<BannedUser>('bans');
+    return Object.values(bans).sort((a, b) => b.bannedAt - a.bannedAt);
+  }
+
+  // --- Stats ---
+  async recordGameResult(
+    chatId: number,
+    entries: { userId: number; name: string; won: boolean; keymasterFail?: boolean }[]
+  ): Promise<void> {
+    const chats = await this.getMap<ChatRecord>('chats');
+    if (chats[String(chatId)]) {
+      chats[String(chatId)].gamesPlayed += 1;
+      await this.ctx.storage.put('chats', chats);
+    }
+
+    const allStats = await this.getMap<Record<string, PlayerStat>>('stats');
+    const chatStats = allStats[String(chatId)] || {};
+
+    for (const e of entries) {
+      const k = String(e.userId);
+      const prev = chatStats[k] || {
+        userId: e.userId,
+        name: e.name,
+        wins: 0,
+        games: 0,
+        keymasterFails: 0,
+      };
+      prev.name = e.name;
+      prev.games += 1;
+      if (e.won) prev.wins += 1;
+      if (e.keymasterFail) prev.keymasterFails += 1;
+      chatStats[k] = prev;
+    }
+
+    allStats[String(chatId)] = chatStats;
+    await this.ctx.storage.put('stats', allStats);
+  }
+
+  async getChatTop(chatId: number): Promise<PlayerStat[]> {
+    const allStats = await this.getMap<Record<string, PlayerStat>>('stats');
+    const chatStats = allStats[String(chatId)] || {};
+    return Object.values(chatStats)
+      .sort((a, b) => b.wins - a.wins || a.games - b.games)
+      .slice(0, 15);
+  }
+}
