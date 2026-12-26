@@ -1,4 +1,4 @@
-name = "yttd-mafia-bot"
+name = "yttdmafiabot"
 main = "src/index.ts"
 compatibility_date = "2026-01-01"
 
