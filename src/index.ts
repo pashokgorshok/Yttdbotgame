@@ -87,7 +87,21 @@ async function handleUpdate(env: Env, update: TgUpdate): Promise<void> {
         await handleAdminCallback(env, cb.id, user.id, cb.message?.message_id, data);
         return;
       }
+      if (data.startsWith('charsec:')) {
+        const [, chatIdStr, sec, pageStr] = data.split(':');
+        const page = Number(pageStr) || 0;
+        const cid = Number(chatIdStr) || 0;
+        const room = env.GAME_ROOM.get(env.GAME_ROOM.idFromName(cid ? `chat:${cid}` : 'pm-helper'));
+        await room.sendCharPickerPm(user.id, cid || undefined, sec, page);
+        await answerCb(env.BOT_TOKEN, cb.id);
+        return;
+      }
 
+      if (data === 'noop') {
+        await answerCb(env.BOT_TOKEN, cb.id);
+        return;
+      }
+      
       if (data.startsWith('setchar:')) {
         const [, chatIdStr, charId] = data.split(':');
         await global.setFavoriteChar(user.id, charId);
