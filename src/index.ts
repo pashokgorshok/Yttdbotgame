@@ -127,9 +127,27 @@ async function handleUpdate(env: Env, update: TgUpdate): Promise<void> {
   const msg = update.message;
   if (!msg || !msg.from) return;
 
-  // Авторегистрация чата при добавлении бота
+  // Авторегистрация + приветствие при добавлении бота
   if (msg.new_chat_members && msg.chat.type !== 'private') {
+    const botAdded = msg.new_chat_members.some((m) => m.is_bot);
     await global.registerChat(msg.chat.id, msg.chat.title || 'Флуд по YTTD');
+
+    if (botAdded) {
+      await sendMsg(
+        env.BOT_TOKEN,
+        msg.chat.id,
+        `🩸 <b>Добро пожаловать в Основную Игру (YTTD)!</b>\n\n` +
+          `Я бот для проведения игр по мотивам Your Turn To Die.\n\n` +
+          `<b>Основные команды:</b>\n` +
+          `/newgame — открыть набор в игру\n` +
+          `/startgame — начать игру\n` +
+          `/stopgame — остановить (только админы)\n` +
+          `/rules — правила и роли\n` +
+          `/top — таблица побед\n` +
+          `/bind — привязать чат к админке\n\n` +
+          `<i>Сделайте меня администратором с правом «Удаление сообщений», чтобы я мог чистить чат ночью и от мёртвых.</i>`
+      );
+    }
   }
 
   const text = (msg.text || '').trim();
