@@ -13,28 +13,60 @@ export const DEFAULT_SETTINGS: ChatSettings = {
 };
 
 export const CHARACTERS: CharacterInfo[] = [
+  // Основные участники
   { id: 'sara', name: 'Сара Чидоин', emoji: '🌸' },
   { id: 'joe', name: 'Джо Тазуна', emoji: '🐕' },
   { id: 'keiji', name: 'Кейджи Шиноги', emoji: '🕵️' },
-  { id: 'sou', name: 'Соу Хиёри', emoji: '🧣' },
   { id: 'kanna', name: 'Канна Кизучи', emoji: '🪣' },
-  { id: 'qtaro', name: 'Кью-таро Бургерберг', emoji: '⚾' },
+  { id: 'qtaro', name: 'Кью-Таро Бургерберг', emoji: '⚾' },
+  { id: 'shin', name: 'Шин Цукими', emoji: '📱' },
   { id: 'reko', name: 'Реко Ябусаме', emoji: '🎸' },
-  { id: 'alice', name: 'Алиса Ябусаме', emoji: '⛓' },
   { id: 'nao', name: 'Нао Эгокоро', emoji: '🎨' },
   { id: 'kai', name: 'Кай Сато', emoji: '🍳' },
   { id: 'gin', name: 'Гин Ибуши', emoji: '🐱' },
   { id: 'mishima', name: 'Казуми Мишима', emoji: '🚬' },
+  { id: 'alice', name: 'Элис Ябусаме', emoji: '⛓' },
   { id: 'ranmaru', name: 'Ранмару Кагеяма', emoji: '🐑' },
   { id: 'mai', name: 'Май Цуруги', emoji: '🥐' },
-  { id: 'anzu', name: 'Анзу Кинаши', emoji: '🤡' },
-  { id: 'kurumada', name: 'Наомичи Курумада', emoji: '🥊' },
-  { id: 'hayasaka', name: 'Шунсуке Хаясака', emoji: '👓' },
   { id: 'hinako', name: 'Хинако Мишуку', emoji: '🎀' },
+  { id: 'hayasaka', name: 'Шунсуке Хаясака', emoji: '👓' },
+  { id: 'kurumada', name: 'Наомичи Курумада', emoji: '🥊' },
+  { id: 'anzu', name: 'Анзу Кинаши', emoji: '🤡' },
+  { id: 'kugie', name: 'Куги Кизучи', emoji: '👧' },
+  { id: 'megumi', name: 'Мегуми Сасахара', emoji: '💼' },
+
+  // Этажные / ASUNARO
   { id: 'miley', name: 'Сью Майли', emoji: '👠' },
-  { id: 'safalin', name: 'Тиа Сафалин', emoji: '🧪' },
   { id: 'ranger', name: 'Рио Рейнджер', emoji: '🎭' },
-  { id: 'midori', name: 'Мидори', emoji: '🌀' },
+  { id: 'safalin', name: 'Тиа Сафалин', emoji: '🧪' },
+  { id: 'gashu', name: 'Гашу Сато', emoji: '🎩' },
+  { id: 'midori', name: 'Мидори / Соу Хиёри', emoji: '🌀' },
+
+  // Дополнительные
+  { id: 'meister', name: 'Мейстер', emoji: '🔧' },
+  { id: 'maple', name: 'Мэйпл', emoji: '🍁' },
+  { id: 'meow', name: 'Мяу-чан', emoji: '😺' },
+  { id: 'ai_shin', name: 'ИИ Шин', emoji: '🤖' },
+  { id: 'urushin', name: 'Уршин', emoji: '🐻' },
+  { id: 'sei', name: 'Сей Сато', emoji: '👔' },
+  { id: 'ryoko', name: 'Рёко Хиросе', emoji: '👩‍⚕️' },
+  { id: 'jin', name: 'Джин Муто', emoji: '👨‍💼' },
+  { id: 'toko', name: 'Токо Рикуно', emoji: '📝' },
+
+  // Куклы / мемы / NPC
+  { id: 'stronghold', name: 'Стронгхолд', emoji: '🏰' },
+  { id: 'ryu', name: 'Рю', emoji: '🐉' },
+  { id: 'klubnichka', name: 'Клубничка', emoji: '🍓' },
+  { id: 'dancing_doll', name: 'Танцующая кукла', emoji: '💃' },
+  { id: 'mr_police', name: 'Мистер полицейский', emoji: '👮' },
+  { id: 'botsun', name: 'Боцун', emoji: '🤖' },
+  { id: 'kobushi', name: 'Кобуши', emoji: '👊' },
+  { id: 'grusem', name: 'Грусем', emoji: '😱' },
+  { id: 'kuro', name: 'Куро', emoji: '🖤' },
+  { id: 'sara_father', name: 'Отец Сары', emoji: '👨' },
+  { id: 'babuyobidu', name: 'Бабу ЁБиду', emoji: '👵' },
+  { id: 'midori_scarf', name: 'Шарф Мидори', emoji: '🧣' },
+  { id: 'pidori', name: 'Пидори', emoji: '🏳️‍🌈' },
 ];
 
 export function getChar(charId?: string): CharacterInfo {
