@@ -1,7 +1,10 @@
 import { Env } from './types';
 import { ROLES } from './yttdData';
+import { askGemini } from './gemini';
 import {
   TgUpdate,
+  TgMessage,
+  TgUser,
   answerCb,
   editMsg,
   esc,
@@ -9,6 +12,7 @@ import {
   sendMsg,
   tgCall,
   deleteMsg,
+  userLink,
 } from './telegram';
 import {
   handleAdminCallback,
@@ -19,7 +23,10 @@ import {
 export { GlobalStoreDO } from './globalStore';
 export { GameRoomDO } from './gameRoom';
 
-function rulesText(): string {
+function rulesText(withAutoDeleteNote = false): string {
+  const note = withAutoDeleteNote
+    ? `\n\n<i>⏳ Это сообщение исчезнет через минуту, чтобы не засорять чат.</i>`
+    : '';
   return (
     `╔══ 📖 <b>ПРАВИЛА · ОСНОВНАЯ ИГРА YTTD</b> ══╗\n\n` +
     Object.values(ROLES)
@@ -31,8 +38,40 @@ function rulesText(): string {
     `/stopgame — остановить игру (админы)\n` +
     `/skip — пропустить фазу (админы)\n` +
     `/top — топ выживших флуда\n` +
-    `/bind — привязать чат к админке`
+    `/rules — правила (удаляются через минуту)\n` +
+    `/ai — вопрос ИИ-помощнику\n` +
+    `/id — свой ID и ID чата\n` +
+    `/bind — привязать чат к админке` +
+    note
   );
+}
+
+/** Вход/выход участников: короткие сообщения, самоудаляются через минуту */
+async function handleMembership(
+  env: Env,
+  global: DurableObjectStub<import('./globalStore').GlobalStoreDO>,
+  chatId: number,
+  msg: TgMessage
+): Promise<void> {
+  const joined = (msg.new_chat_members || []).filter((m: TgUser) => !m.is_bot);
+  const left = msg.left_chat_member;
+
+  for (const u of joined) {
+    const sent = await sendMsg(
+      env.BOT_TOKEN,
+      chatId,
+      `🩸 ${userLink(u.id, u.first_name)} вошёл во Флуд. Пусть выживёт сильнейший!`
+    );
+    if (sent) await global.scheduleAutoDelete(chatId, sent.message_id, 60);
+  }
+  if (left && !left.is_bot) {
+    const sent = await sendMsg(
+      env.BOT_TOKEN,
+      chatId,
+      `🚪 ${userLink(left.id, left.first_name)} покинул Флуд. Ошейник не спас...`
+    );
+    if (sent) await global.scheduleAutoDelete(chatId, sent.message_id, 60);
+  }
 }
 
 export default {
@@ -157,10 +196,12 @@ async function handleUpdate(env: Env, update: TgUpdate): Promise<void> {
           `/newgame — открыть набор в игру\n` +
           `/startgame — начать игру\n` +
           `/stopgame — остановить (только админы)\n` +
-          `/rules — правила и роли\n` +
+          `/rules — правила и роли (удалятся через минуту)\n` +
+          `/ai — вопрос ИИ-помощнику\n` +
+          `/id — свой ID и ID чата\n` +
           `/top — таблица побед\n` +
           `/bind — привязать чат к админке\n\n` +
-          `<i>Сделайте меня администратором с правом «Удаление сообщений», чтобы я мог чистить чат ночью и от мёртвых.</i>`
+          `<i>Сделайте меня администратором с правом «Удаление сообщений», чтобы я мог чистить чат ночью, удалять правила и приветствия.</i>`
       );
     }
   }
@@ -223,6 +264,23 @@ async function handleUpdate(env: Env, update: TgUpdate): Promise<void> {
       return;
     }
 
+    // ИИ-помощник (Gemini) в ЛС — ответ остаётся навсегда
+    if (text.startsWith('/ai') || text.startsWith('/ask')) {
+      const question = text.split(/\s+/).slice(1).join(' ').trim();
+      if (!question) {
+        await sendMsg(
+          env.BOT_TOKEN,
+          user.id,
+          '🤖 Напишите вопрос после команды: <code>/ai как играть за Ключника?</code>'
+        );
+        return;
+      }
+      const answer = await askGemini(env, question);
+      // gemini.ts возвращает готовое HTML-сообщение (включая текст ошибок)
+      await sendMsg(env.BOT_TOKEN, user.id, answer);
+      return;
+    }
+
     return;
   }
 
@@ -230,6 +288,15 @@ async function handleUpdate(env: Env, update: TgUpdate): Promise<void> {
   if (msg.chat.type === 'group' || msg.chat.type === 'supergroup') {
     const chatId = msg.chat.id;
     const room = env.GAME_ROOM.get(env.GAME_ROOM.idFromName(`chat:${chatId}`));
+    const chatTitle = msg.chat.title || 'Флуд по YTTD';
+
+    // Вход/выход участников: бот видит их и пишет короткие сообщения,
+    // которые через минуту удаляются сами
+    if (msg.new_chat_members || msg.left_chat_member) {
+      await global.registerChat(chatId, chatTitle);
+      await handleMembership(env, global, chatId, msg);
+      if (!text.startsWith('/')) return;
+    }
 
     // Ограничение чата: ночь — все молчат, мёртвые — молчат всегда во время игры
     // Админы чата и бот-админы могут писать
@@ -246,7 +313,6 @@ async function handleUpdate(env: Env, update: TgUpdate): Promise<void> {
     if (!text.startsWith('/')) return;
 
     const cmd = text.split(/[@\s]/)[0].toLowerCase();
-    const chatTitle = msg.chat.title || 'Флуд по YTTD';
     if (cmd === '/newgame' || cmd === '/game' || cmd === '/yttd') {
       await room.openLobby(chatId, chatTitle, msg.from);
       return;
@@ -279,7 +345,41 @@ async function handleUpdate(env: Env, update: TgUpdate): Promise<void> {
     }
 
     if (cmd === '/rules') {
-      await sendMsg(env.BOT_TOKEN, chatId, rulesText());
+      // Правила в группе живут ровно минуту: удаляется и сам пост, и команда
+      const sent = await sendMsg(env.BOT_TOKEN, chatId, rulesText(true));
+      if (sent) await global.scheduleAutoDelete(chatId, sent.message_id, 60);
+      if (msg.message_id) await global.scheduleAutoDelete(chatId, msg.message_id, 60);
+      return;
+    }
+
+    if (cmd === '/id') {
+      const sent = await sendMsg(
+        env.BOT_TOKEN,
+        chatId,
+        `🆔 Ваш Telegram ID: <code>${msg.from.id}</code>\n💬 ID этого чата: <code>${chatId}</code>\n\n` +
+          `<i>ID нужен администратору, чтобы выдать доступ через раздел «👥 Доступ».</i>`
+      );
+      if (sent) await global.scheduleAutoDelete(chatId, sent.message_id, 60);
+      if (msg.message_id) await global.scheduleAutoDelete(chatId, msg.message_id, 60);
+      return;
+    }
+
+    if (cmd === '/ai' || cmd === '/ask') {
+      const question = text.split(/\s+/).slice(1).join(' ').trim();
+      if (msg.message_id) await global.scheduleAutoDelete(chatId, msg.message_id, 30);
+      if (!question) {
+        const hint = await sendMsg(
+          env.BOT_TOKEN,
+          chatId,
+          '🤖 Напишите вопрос после команды: <code>/ai как играть за Мудреца?</code>'
+        );
+        if (hint) await global.scheduleAutoDelete(chatId, hint.message_id, 30);
+        return;
+      }
+      const answer = await askGemini(env, question);
+      // Ответ Gemini удаляется сам через 2 минуты, чтобы не засорять чат
+      const sent = await sendMsg(env.BOT_TOKEN, chatId, answer);
+      if (sent) await global.scheduleAutoDelete(chatId, sent.message_id, 120);
       return;
     }
 
