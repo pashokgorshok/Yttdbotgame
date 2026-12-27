@@ -425,13 +425,21 @@ export class GameRoomDO extends DurableObject<Env> {
     }
   }
 
-  async sendCharPickerPm(userId: number, chatId?: number, section: string = 'canon', page = 0): Promise<void> {
-    const SECTIONS: Record<string, { title: string; emoji: string }> = {
-      canon: { title: 'Канон', emoji: '🩸' },
-      asunaro: { title: 'ASUNARO', emoji: '🔪' },
-      extra: { title: 'Дополнительные', emoji: '✨' },
-      meme: { title: 'Мемы / Куклы', emoji: '🎭' },
-    };
+  async sendCharPickerPm(
+  userId: number,
+  chatId?: number,
+  section: string = 'canon',
+  page = 0,
+  messageId?: number   // ← добавить
+): Promise<void> {
+  // ... весь существующий код построения text + buttons без изменений ...
+
+  if (messageId) {
+    await editMsg(this.env.BOT_TOKEN, userId, messageId, text, buttons);
+  } else {
+    await sendMsg(this.env.BOT_TOKEN, userId, text, buttons);
+  }
+  }
 
     const current = SECTIONS[section] ? section : 'canon';
     const list = CHARACTERS.filter((c) => c.section === current);
