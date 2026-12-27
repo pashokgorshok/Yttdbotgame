@@ -1,4 +1,4 @@
-import { CharacterInfo, ChatSettings, FloorMasterId, RoleId } from './types';
+import { ChatSettings, FloorMasterId, RoleId } from './types';
 
 export const DEFAULT_SETTINGS: ChatSettings = {
   floorMaster: 'miley',
