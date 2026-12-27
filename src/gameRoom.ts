@@ -120,7 +120,7 @@ export class GameRoomDO extends DurableObject<Env> {
       return;
     }
     if (await global.isBanned(host.id)) {
-      await sendMsg(this.env.BOT_TOKEN, chatId, `🚫 ${userLink(host.id, host.name || host.first_name)} отстранён от игр.`);
+      await sendMsg(this.env.BOT_TOKEN, chatId, `🚫 ${userLink(host.id, host.first_name)} отстранён от игр.`);
       return;
     }
 
@@ -459,7 +459,7 @@ export class GameRoomDO extends DurableObject<Env> {
       for (const ch of slice.slice(i, i + 2)) {
         row.push({
           text: `${ch.emoji} ${ch.name}`,
-          callback_data: `setchar:\( {chatId || 0}: \){ch.id}`,
+          callback_data: `setchar:${chatId || 0}:${ch.id}`,
         });
       }
       buttons.push(row);
@@ -469,18 +469,18 @@ export class GameRoomDO extends DurableObject<Env> {
     if (totalPages > 1) {
       const nav: InlineButton[] = [];
       if (safePage > 0) {
-        nav.push({ text: '⬅️', callback_data: `charsec:\( {chatId || 0}: \){current}:${safePage - 1}` });
+        nav.push({ text: '⬅️', callback_data: `charsec:${chatId || 0}:${current}:${safePage - 1}` });
       }
-      nav.push({ text: `\( {safePage + 1}/ \){totalPages}`, callback_data: 'noop' });
+      nav.push({ text: `${safePage + 1}/${totalPages}`, callback_data: 'noop' });
       if (safePage < totalPages - 1) {
-        nav.push({ text: '➡️', callback_data: `charsec:\( {chatId || 0}: \){current}:${safePage + 1}` });
+        nav.push({ text: '➡️', callback_data: `charsec:${chatId || 0}:${current}:${safePage + 1}` });
       }
       buttons.push(nav);
     }
 
     const text =
       `🎭 <b>Выбор персонажа</b>\n` +
-      `\( {SECTIONS[current].emoji} <b> \){SECTIONS[current].title}</b> · стр. \( {safePage + 1}/ \){totalPages}\n\n` +
+      `${SECTIONS[current].emoji} <b>${SECTIONS[current].title}</b> · стр. ${safePage + 1}/${totalPages}\n\n` +
       `Нажми на персонажа:`;
 
     await sendMsg(this.env.BOT_TOKEN, userId, text, buttons);
@@ -540,10 +540,22 @@ export class GameRoomDO extends DurableObject<Env> {
   async forceSkip(chatId: number): Promise<boolean> {
     const state = await this.getState();
     if (!state || state.phase === 'idle' || state.phase === 'finished') return false;
-    if (state.phase === 'lobby') return this.startGame(state);
-    if (state.phase === 'night') return this.resolveNight(state);
-    if (state.phase === 'day') return this.startVote(state);
-    if (state.phase === 'vote') return this.resolveVote(state);
+    if (state.phase === 'lobby') {
+      await this.startGame(state);
+      return true;
+    }
+    if (state.phase === 'night') {
+      await this.resolveNight(state);
+      return true;
+    }
+    if (state.phase === 'day') {
+      await this.startVote(state);
+      return true;
+    }
+    if (state.phase === 'vote') {
+      await this.resolveVote(state);
+      return true;
+    }
     return false;
   }
   /** Проверка, нужно ли удалять сообщение пользователя */
