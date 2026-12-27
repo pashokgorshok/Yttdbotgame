@@ -3,9 +3,18 @@ export type GameMode = 'mafia' | 'classic';
 export type RoleId = 'executor' | 'keymaster' | 'sage' | 'sacrifice' | 'guardian' | 'commoner';
 export type Phase = 'idle' | 'lobby' | 'night' | 'day' | 'vote' | 'finished';
 
+export type RoleBookingStatus = 'free' | 'taken' | 'reserved' | 'admin';
+
+export interface RoleBooking {
+  status: RoleBookingStatus;
+  holder?: string;
+  updatedAt: number;
+}
+
 export interface Env {
   BOT_TOKEN: string;
   ADMIN_PASSWORD?: string;
+  ADMIN_IDS?: string;
   WEBHOOK_SECRET?: string;
   GLOBAL_STORE: DurableObjectNamespace<import('./globalStore').GlobalStoreDO>;
   GAME_ROOM: DurableObjectNamespace<import('./gameRoom').GameRoomDO>;
@@ -34,7 +43,8 @@ export interface ChatRecord {
 
 export interface AdminSession {
   selectedChatId?: number;
-  awaitingInput?: 'broadcast' | 'ban' | 'unban';
+  awaitingInput?: 'broadcast' | 'ban' | 'unban' | 'grant' | 'revoke' | 'roleholder';
+  pendingRoleId?: RoleId;
 }
 
 export interface BannedUser {

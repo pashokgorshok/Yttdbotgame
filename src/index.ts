@@ -39,11 +39,12 @@ export default {
   async fetch(request: Request, env: Env): Promise<Response> {
     const url = new URL(request.url);
 
-    // Удобная привязка вебхука: https://<worker>.workers.dev/setup?key=yttdbotik
+    // Удобная привязка вебхука: https://<worker>.workers.dev/setup?key=<секрет>
+    // Секрет берётся из переменных ADMIN_PASSWORD или WEBHOOK_SECRET (дефолта больше нет)
     if (url.pathname === '/setup') {
       const key = url.searchParams.get('key');
-      const expected = env.ADMIN_PASSWORD || 'yttdbotik';
-      if (key !== expected) {
+      const expected = (env.ADMIN_PASSWORD || env.WEBHOOK_SECRET || '').trim();
+      if (!expected || key !== expected) {
         return new Response('Forbidden', { status: 403 });
       }
       const webhookUrl = `${url.origin}/webhook`;
@@ -101,7 +102,7 @@ async function handleUpdate(env: Env, update: TgUpdate): Promise<void> {
         await answerCb(env.BOT_TOKEN, cb.id);
         return;
       }
-      
+
       if (data.startsWith('setchar:')) {
         const [, chatIdStr, charId] = data.split(':');
         await global.setFavoriteChar(user.id, charId);
@@ -171,25 +172,19 @@ async function handleUpdate(env: Env, update: TgUpdate): Promise<void> {
     const user = msg.from;
     await global.registerPmUser(user);
 
-    // Проверка пароля входа в админку (yttdbotik)
-    if (await global.tryAuthAdmin(user.id, text)) {
-      await sendMsg(
-        env.BOT_TOKEN,
-        user.id,
-        '🔓 <b>ДОСТУП К ТЕРМИНАЛУ ASUNARO РАЗРЕШЁН.</b>'
-      );
-      await renderAdminHome(env, user.id);
-      return;
-    }
-
-    // Если админ вводит текст для бродкаста или бана
+    // Если админ вводит текст для бродкаста, бана, доступа или записи ролей
     if (await handleAdminInput(env, msg)) return;
 
     if (text === '/admin') {
       if (await global.isAdmin(user.id)) {
         await renderAdminHome(env, user.id);
       } else {
-        await sendMsg(env.BOT_TOKEN, user.id, '🔐 Введите пароль администратора:');
+        await sendMsg(
+          env.BOT_TOKEN,
+          user.id,
+          '🔐 <b>Доступ к терминалу ASUNARO — только по приглашению.</b>\n' +
+            'Попросите администратора выдать вам доступ через раздел «👥 Доступ» админ-панели.'
+        );
       }
       return;
     }

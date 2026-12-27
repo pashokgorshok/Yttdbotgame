@@ -7,9 +7,11 @@ import {
   Env,
   PlayerStat,
   PmUserRecord,
+  RoleBooking,
+  RoleId,
 } from './types';
 import { tgCall, TgUser } from './telegram';
-import { DEFAULT_SETTINGS } from './yttdData';
+import { DEFAULT_SETTINGS, ROLES } from './yttdData';
 
 export class GlobalStoreDO extends DurableObject<Env> {
   constructor(ctx: DurableObjectState, env: Env) {
@@ -62,29 +64,54 @@ export class GlobalStoreDO extends DurableObject<Env> {
     return map[String(userId)]?.favoriteCharId;
   }
 
-  // --- Admins (пароль yttdbotik) ---
-  async tryAuthAdmin(userId: number, input: string): Promise<boolean> {
-    const expected = (this.env.ADMIN_PASSWORD || 'yttdbotik').trim();
-    if (input.trim() !== expected) return false;
-    const admins = (await this.ctx.storage.get<number[]>('admins')) || [];
-    if (!admins.includes(userId)) {
-      admins.push(userId);
+  // --- Admins (доступ выдаётся вручную, без пароля) ---
+  private async getAdminList(): Promise<number[]> {
+    let admins = await this.ctx.storage.get<number[]>('admins');
+    if (admins === undefined) {
+      // Первичный админ задаётся переменной ADMIN_IDS (Telegram ID через запятую)
+      admins = (this.env.ADMIN_IDS || '')
+        .split(',')
+        .map((s) => Number(s.trim()))
+        .filter((n) => Number.isFinite(n) && n > 0);
       await this.ctx.storage.put('admins', admins);
     }
-    return true;
+    return admins;
   }
 
   async isAdmin(userId: number): Promise<boolean> {
-    const admins = (await this.ctx.storage.get<number[]>('admins')) || [];
-    return admins.includes(userId);
+    return (await this.getAdminList()).includes(userId);
   }
 
-  async logoutAdmin(userId: number): Promise<void> {
-    const admins = (await this.ctx.storage.get<number[]>('admins')) || [];
+  async listAdmins(): Promise<{ id: number; name?: string }[]> {
+    const admins = await this.getAdminList();
+    const pmUsers = await this.getMap<PmUserRecord>('pmUsers');
+    return admins.map((id) => ({
+      id,
+      name: pmUsers[String(id)]?.firstName || pmUsers[String(id)]?.username,
+    }));
+  }
+
+  async grantAdmin(userId: number): Promise<boolean> {
+    const admins = await this.getAdminList();
+    if (admins.includes(userId)) return false;
+    admins.push(userId);
+    await this.ctx.storage.put('admins', admins);
+    return true;
+  }
+
+  async revokeAdmin(userId: number): Promise<boolean> {
+    const admins = await this.getAdminList();
+    if (!admins.includes(userId)) return false;
     await this.ctx.storage.put(
       'admins',
       admins.filter((id) => id !== userId)
     );
+    await this.setAdminSession(userId, {});
+    return true;
+  }
+
+  async logoutAdmin(userId: number): Promise<void> {
+    // Права больше не привязаны к «сессии»: просто закрываем терминал
     await this.setAdminSession(userId, {});
   }
 
@@ -97,6 +124,27 @@ export class GlobalStoreDO extends DurableObject<Env> {
     const sessions = await this.getMap<AdminSession>('adminSessions');
     sessions[String(userId)] = session;
     await this.ctx.storage.put('adminSessions', sessions);
+  }
+
+  // --- Запись ролей (админ-функция) ---
+  async getRoleBookings(): Promise<Record<RoleId, RoleBooking>> {
+    const saved =
+      (await this.ctx.storage.get<Record<string, RoleBooking>>('roleBookings')) || {};
+    const out = {} as Record<RoleId, RoleBooking>;
+    for (const id of Object.keys(ROLES) as RoleId[]) {
+      out[id] = saved[id] || { status: 'free', updatedAt: 0 };
+    }
+    return out;
+  }
+
+  async setRoleBooking(roleId: RoleId, patch: Partial<RoleBooking>): Promise<RoleBooking> {
+    const saved =
+      (await this.ctx.storage.get<Record<string, RoleBooking>>('roleBookings')) || {};
+    const prev: RoleBooking = saved[roleId] || { status: 'free', updatedAt: 0 };
+    const next: RoleBooking = { ...prev, ...patch, updatedAt: Date.now() };
+    saved[roleId] = next;
+    await this.ctx.storage.put('roleBookings', saved);
+    return next;
   }
 
   // --- Chats & Settings ---

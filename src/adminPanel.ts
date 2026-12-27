@@ -1,5 +1,5 @@
-import { Env, FloorMasterId } from './types';
-import { FLOOR_MASTERS } from './yttdData';
+import { Env, FloorMasterId, RoleBookingStatus, RoleId } from './types';
+import { FLOOR_MASTERS, ROLES } from './yttdData';
 import {
   InlineButton,
   TgMessage,
@@ -8,6 +8,18 @@ import {
   esc,
   sendMsg,
 } from './telegram';
+
+const ROLE_STATUS: Record<RoleBookingStatus, { emoji: string; label: string }> = {
+  free: { emoji: '', label: 'Свободно' },
+  taken: { emoji: '💍', label: 'Занято' },
+  reserved: { emoji: '🌚', label: 'Забронирован' },
+  admin: { emoji: '🪡', label: 'Админ' },
+};
+
+function statusLabel(status: RoleBookingStatus): string {
+  const st = ROLE_STATUS[status];
+  return st.emoji ? `${st.emoji} ${st.label}` : st.label;
+}
 
 export async function renderAdminHome(env: Env, userId: number, editMsgId?: number): Promise<void> {
   const global = env.GLOBAL_STORE.get(env.GLOBAL_STORE.idFromName('global'));
@@ -62,14 +74,107 @@ export async function renderAdminHome(env: Env, userId: number, editMsgId?: numb
       { text: '🚫 Бан-лист', callback_data: 'adm:bans' },
     ],
     [
+      { text: '🎭 Запись ролей', callback_data: 'adm:roles' },
+      { text: '👥 Доступ', callback_data: 'adm:access' },
+    ],
+    [
       { text: '📊 Статистика чата', callback_data: 'adm:stats' },
       { text: `🔐 Вайтлист: ${wl ? 'ВКЛ' : 'ВЫКЛ'}`, callback_data: 'adm:toggle_wl' },
     ],
-    [{ text: '🔒 Выйти из админки', callback_data: 'adm:logout' }],
+    [{ text: '🔒 Закрыть терминал', callback_data: 'adm:logout' }],
   ];
 
   if (editMsgId) {
     await editMsg(env.BOT_TOKEN, userId, editMsgId, text, buttons);
+  } else {
+    await sendMsg(env.BOT_TOKEN, userId, text, buttons);
+  }
+}
+
+async function renderRoleBookings(env: Env, userId: number, editMsgId?: number): Promise<void> {
+  const global = env.GLOBAL_STORE.get(env.GLOBAL_STORE.idFromName('global'));
+  const bookings = await global.getRoleBookings();
+
+  const lines = (Object.keys(ROLES) as RoleId[])
+    .map((id) => {
+      const r = ROLES[id];
+      const b = bookings[id];
+      const holder = b.holder ? ` · <i>${esc(b.holder)}</i>` : '';
+      return `${r.emoji} <b>${esc(r.name)}</b> — ${statusLabel(b.status)}${holder}`;
+    })
+    .join('\n');
+
+  const text =
+    `╔══ 🎭 <b>ЗАПИСЬ РОЛЕЙ</b> ══╗\n\n` +
+    `${lines}\n\n` +
+    `<i>Легенда: Свободно · 💍 Занято · 🌚 Забронирован · 🪡 Админ</i>\n` +
+    `<i>Нажмите на роль, чтобы изменить её статус.</i>`;
+
+  const roleIds = Object.keys(ROLES) as RoleId[];
+  const buttons: InlineButton[][] = [];
+  for (let i = 0; i < roleIds.length; i += 2) {
+    buttons.push(
+      roleIds.slice(i, i + 2).map((id) => ({
+        text: `${ROLES[id].emoji} ${ROLES[id].name}`,
+        callback_data: `adm:role:${id}`,
+      }))
+    );
+  }
+  buttons.push([{ text: '⬅️ В терминал', callback_data: 'adm:home' }]);
+
+  if (editMsgId) {
+    await editMsg(env.BOT_TOKEN, userId, editMsgId, text, buttons);
+  } else {
+    await sendMsg(env.BOT_TOKEN, userId, text, buttons);
+  }
+}
+
+async function renderRoleDetail(
+  env: Env,
+  userId: number,
+  msgId: number | undefined,
+  roleId: RoleId
+): Promise<void> {
+  const global = env.GLOBAL_STORE.get(env.GLOBAL_STORE.idFromName('global'));
+  const booking = (await global.getRoleBookings())[roleId];
+  const r = ROLES[roleId];
+
+  const text =
+    `🎭 <b>${esc(r.name)}</b> ${r.emoji}\n` +
+    `ℹ️ ${esc(r.shortDesc)}\n\n` +
+    `Статус: <b>${statusLabel(booking.status)}</b>\n` +
+    (booking.holder ? `Записан: <i>${esc(booking.holder)}</i>\n` : '');
+
+  const buttons: InlineButton[][] = [
+    [
+      {
+        text: `${booking.status === 'free' ? '• ' : ''}Свободно`,
+        callback_data: `adm:rstat:${roleId}:free`,
+      },
+      {
+        text: `${booking.status === 'taken' ? '• ' : ''}💍 Занято`,
+        callback_data: `adm:rstat:${roleId}:taken`,
+      },
+    ],
+    [
+      {
+        text: `${booking.status === 'reserved' ? '• ' : ''}🌚 Забронирован`,
+        callback_data: `adm:rstat:${roleId}:reserved`,
+      },
+      {
+        text: `${booking.status === 'admin' ? '• ' : ''}🪡 Админ`,
+        callback_data: `adm:rstat:${roleId}:admin`,
+      },
+    ],
+    [{ text: '✍️ Указать, кто занял роль', callback_data: `adm:rholder:${roleId}` }],
+    [
+      { text: '⬅️ К списку ролей', callback_data: 'adm:roles' },
+      { text: '🖥 В терминал', callback_data: 'adm:home' },
+    ],
+  ];
+
+  if (msgId) {
+    await editMsg(env.BOT_TOKEN, userId, msgId, text, buttons);
   } else {
     await sendMsg(env.BOT_TOKEN, userId, text, buttons);
   }
@@ -85,7 +190,7 @@ export async function handleAdminInput(env: Env, msg: TgMessage): Promise<boolea
 
   const text = (msg.text || '').trim();
   if (text === '/cancel') {
-    await global.setAdminSession(userId, { ...session, awaitingInput: undefined });
+    await global.setAdminSession(userId, { ...session, awaitingInput: undefined, pendingRoleId: undefined });
     await sendMsg(env.BOT_TOKEN, userId, '↩️ Ввод отменён.');
     await renderAdminHome(env, userId);
     return true;
@@ -155,6 +260,77 @@ export async function handleAdminInput(env: Env, msg: TgMessage): Promise<boolea
     return true;
   }
 
+  if (session.awaitingInput === 'grant') {
+    const fwdUser = msg.forward_origin?.sender_user || msg.forward_from;
+    let targetId = fwdUser?.id;
+    let targetName = fwdUser?.first_name;
+    if (!targetId) {
+      const parsed = Number(text.split(/\s+/)[0]);
+      if (Number.isFinite(parsed) && parsed > 0) targetId = parsed;
+    }
+    if (!targetId) {
+      await sendMsg(
+        env.BOT_TOKEN,
+        userId,
+        '⚠️ Не удалось распознать ID. Пришлите числовой Telegram ID или перешлите сообщение пользователя (либо /cancel).'
+      );
+      return true;
+    }
+    const added = await global.grantAdmin(targetId);
+    await global.setAdminSession(userId, { ...session, awaitingInput: undefined });
+    await sendMsg(
+      env.BOT_TOKEN,
+      userId,
+      added
+        ? `✅ Доступ к терминалу выдан: <code>${targetId}</code>${targetName ? ` (${esc(targetName)})` : ''}. Теперь /admin сработает у этого пользователя.`
+        : `⚠️ Пользователь <code>${targetId}</code> уже имеет доступ.`
+    );
+    await renderAdminHome(env, userId);
+    return true;
+  }
+
+  if (session.awaitingInput === 'revoke') {
+    const parsed = Number(text);
+    if (!Number.isFinite(parsed) || parsed <= 0) {
+      await sendMsg(env.BOT_TOKEN, userId, '⚠️ Введите числовой ID (или /cancel).');
+      return true;
+    }
+    if (parsed === userId) {
+      await sendMsg(env.BOT_TOKEN, userId, '⛔ Нельзя забрать доступ у самого себя.');
+      return true;
+    }
+    const removed = await global.revokeAdmin(parsed);
+    await global.setAdminSession(userId, { ...session, awaitingInput: undefined });
+    await sendMsg(
+      env.BOT_TOKEN,
+      userId,
+      removed ? `✅ Доступ забран у <code>${parsed}</code>.` : '⚠️ Этого ID нет среди админов.'
+    );
+    await renderAdminHome(env, userId);
+    return true;
+  }
+
+  if (session.awaitingInput === 'roleholder') {
+    const roleId = session.pendingRoleId;
+    await global.setAdminSession(userId, {
+      ...session,
+      awaitingInput: undefined,
+      pendingRoleId: undefined,
+    });
+    if (roleId && ROLES[roleId]) {
+      await global.setRoleBooking(roleId, { holder: text.slice(0, 64) });
+      await sendMsg(
+        env.BOT_TOKEN,
+        userId,
+        `✍️ Записал за роль «${esc(ROLES[roleId].name)}»: <i>${esc(text.slice(0, 64))}</i>`
+      );
+      await renderRoleBookings(env, userId);
+    } else {
+      await sendMsg(env.BOT_TOKEN, userId, '⚠️ Роль не выбрана. Откройте «🎭 Запись ролей» заново.');
+    }
+    return true;
+  }
+
   return false;
 }
 
@@ -167,7 +343,7 @@ export async function handleAdminCallback(
 ): Promise<void> {
   const global = env.GLOBAL_STORE.get(env.GLOBAL_STORE.idFromName('global'));
   if (!(await global.isAdmin(userId))) {
-    await answerCb(env.BOT_TOKEN, cbId, 'Сессия админа неактивна. Введите пароль.', true);
+    await answerCb(env.BOT_TOKEN, cbId, 'Доступ не выдан. Попросите администратора добавить вас.', true);
     return;
   }
 
@@ -176,9 +352,110 @@ export async function handleAdminCallback(
   const cmd = parts[1];
 
   if (cmd === 'home') {
-    await global.setAdminSession(userId, { ...session, awaitingInput: undefined });
+    await global.setAdminSession(userId, { ...session, awaitingInput: undefined, pendingRoleId: undefined });
     await answerCb(env.BOT_TOKEN, cbId);
     await renderAdminHome(env, userId, msgId);
+    return;
+  }
+
+  if (cmd === 'roles') {
+    await answerCb(env.BOT_TOKEN, cbId);
+    await renderRoleBookings(env, userId, msgId);
+    return;
+  }
+
+  if (cmd === 'role') {
+    const roleId = parts[2] as RoleId;
+    if (!ROLES[roleId]) {
+      await answerCb(env.BOT_TOKEN, cbId);
+      return;
+    }
+    await answerCb(env.BOT_TOKEN, cbId);
+    await renderRoleDetail(env, userId, msgId, roleId);
+    return;
+  }
+
+  if (cmd === 'rstat') {
+    const roleId = parts[2] as RoleId;
+    const status = parts[3] as RoleBookingStatus;
+    if (!ROLES[roleId] || !ROLE_STATUS[status]) {
+      await answerCb(env.BOT_TOKEN, cbId);
+      return;
+    }
+    await global.setRoleBooking(roleId, { status });
+    await answerCb(env.BOT_TOKEN, cbId, 'Статус роли обновлён!');
+    await renderRoleDetail(env, userId, msgId, roleId);
+    return;
+  }
+
+  if (cmd === 'rholder') {
+    const roleId = parts[2] as RoleId;
+    if (!ROLES[roleId]) {
+      await answerCb(env.BOT_TOKEN, cbId);
+      return;
+    }
+    await global.setAdminSession(userId, {
+      ...session,
+      awaitingInput: 'roleholder',
+      pendingRoleId: roleId,
+    });
+    await answerCb(env.BOT_TOKEN, cbId);
+    await editMsg(
+      env.BOT_TOKEN,
+      userId,
+      msgId!,
+      `✍️ Роль: <b>${esc(ROLES[roleId].name)}</b>\nОтправьте имя или @username того, кто её занимает (или /cancel):`,
+      [[{ text: '❌ Отмена', callback_data: `adm:role:${roleId}` }]]
+    );
+    return;
+  }
+
+  if (cmd === 'access') {
+    const admins = await global.listAdmins();
+    const body =
+      admins.length > 0
+        ? admins.map((a) => `• <code>${a.id}</code>${a.name ? ` — ${esc(a.name)}` : ''}`).join('\n')
+        : '<i>Пока никого. Выдайте доступ по Telegram ID.</i>';
+    await answerCb(env.BOT_TOKEN, cbId);
+    await editMsg(
+      env.BOT_TOKEN,
+      userId,
+      msgId!,
+      `👥 <b>Доступ к терминалу ASUNARO</b>\n\n${body}\n\n<i>Пароля больше нет: доступ выдаётся администратором вручную.</i>`,
+      [
+        [
+          { text: '➕ Выдать доступ', callback_data: 'adm:grant_ask' },
+          { text: '➖ Забрать доступ', callback_data: 'adm:revoke_ask' },
+        ],
+        [{ text: '⬅️ Назад', callback_data: 'adm:home' }],
+      ]
+    );
+    return;
+  }
+
+  if (cmd === 'grant_ask') {
+    await global.setAdminSession(userId, { ...session, awaitingInput: 'grant' });
+    await answerCb(env.BOT_TOKEN, cbId);
+    await editMsg(
+      env.BOT_TOKEN,
+      userId,
+      msgId!,
+      '➕ Пришлите числовой <b>Telegram ID</b> пользователя или <b>перешлите</b> любое его сообщение (или /cancel):',
+      [[{ text: '❌ Отмена', callback_data: 'adm:access' }]]
+    );
+    return;
+  }
+
+  if (cmd === 'revoke_ask') {
+    await global.setAdminSession(userId, { ...session, awaitingInput: 'revoke' });
+    await answerCb(env.BOT_TOKEN, cbId);
+    await editMsg(
+      env.BOT_TOKEN,
+      userId,
+      msgId!,
+      '➖ Пришлите числовой <b>Telegram ID</b>, у которого забрать доступ (или /cancel):',
+      [[{ text: '❌ Отмена', callback_data: 'adm:access' }]]
+    );
     return;
   }
 
@@ -434,8 +711,8 @@ export async function handleAdminCallback(
 
   if (cmd === 'logout') {
     await global.logoutAdmin(userId);
-    await answerCb(env.BOT_TOKEN, cbId, 'Доступ закрыт.');
-    await editMsg(env.BOT_TOKEN, userId, msgId!, '🔒 Терминал ASUNARO заблокирован.');
+    await answerCb(env.BOT_TOKEN, cbId, 'Терминал закрыт.');
+    await editMsg(env.BOT_TOKEN, userId, msgId!, '🔒 Терминал ASUNARO закрыт.');
     return;
   }
 
