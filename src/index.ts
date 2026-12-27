@@ -145,13 +145,14 @@ async function handleUpdate(env: Env, update: TgUpdate): Promise<void> {
         return;
       }
       if (data.startsWith('charsec:')) {
-        const [, chatIdStr, sec, pageStr] = data.split(':');
-        const page = Number(pageStr) || 0;
-        const cid = Number(chatIdStr) || 0;
-        const room = env.GAME_ROOM.get(env.GAME_ROOM.idFromName(cid ? `chat:${cid}` : 'pm-helper'));
-        await room.sendCharPickerPm(user.id, cid || undefined, sec, page);
-        await answerCb(env.BOT_TOKEN, cb.id);
-        return;
+  const [, chatIdStr, sec, pageStr] = data.split(':');
+  const page = Number(pageStr) || 0;
+  const cid = Number(chatIdStr) || 0;
+  const room = env.GAME_ROOM.get(env.GAME_ROOM.idFromName(cid ? `chat:${cid}` : 'pm-helper'));
+  // передаём message_id, чтобы редактировать
+  await room.sendCharPickerPm(user.id, cid || undefined, sec, page, cb.message?.message_id);
+  await answerCb(env.BOT_TOKEN, cb.id);
+  return;
       }
 
       if (data === 'noop') {
