@@ -15,6 +15,7 @@ export interface Env {
   BOT_TOKEN: string;
   ADMIN_PASSWORD?: string;
   ADMIN_IDS?: string;
+  GEMINI_API_KEY?: string;
   WEBHOOK_SECRET?: string;
   GLOBAL_STORE: DurableObjectNamespace<import('./globalStore').GlobalStoreDO>;
   GAME_ROOM: DurableObjectNamespace<import('./gameRoom').GameRoomDO>;
@@ -30,6 +31,7 @@ export interface ChatSettings {
   lobbySec: number;
   minPlayers: number;
   allowEarlyDayVote: boolean;
+  rulesText?: string;
 }
 
 export interface ChatRecord {
@@ -43,8 +45,14 @@ export interface ChatRecord {
 
 export interface AdminSession {
   selectedChatId?: number;
-  awaitingInput?: 'broadcast' | 'ban' | 'unban' | 'grant' | 'revoke' | 'roleholder';
+  awaitingInput?: 'broadcast' | 'ban' | 'unban' | 'grant' | 'revoke' | 'roleholder' | 'rules';
   pendingRoleId?: RoleId;
+}
+
+export interface AutoDeleteEntry {
+  chatId: number;
+  messageId: number;
+  deleteAt: number;
 }
 
 export interface BannedUser {

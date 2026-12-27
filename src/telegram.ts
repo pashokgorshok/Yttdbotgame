@@ -25,6 +25,7 @@ export interface TgMessage {
   };
   reply_to_message?: TgMessage;
   new_chat_members?: TgUser[];
+  left_chat_member?: TgUser;
 }
 
 export interface TgCallbackQuery {
