@@ -78,13 +78,25 @@ export class GlobalStoreDO extends DurableObject<Env> {
   private async getAdminList(): Promise<number[]> {
     const envIds = this.parseAdminIds(this.env.ADMIN_IDS);
     let admins = await this.ctx.storage.get<number[]>('admins');
-    if (admins === undefined || (admins.length === 0 && envIds.length > 0)) {
-      // Первый запуск ИЛИ в хранилище остался пустой кэш от старого деплоя:
-      // берём список прямо из ADMIN_IDS (его теперь видно даже после смены секрета)
+    if (admins === undefined) {
+      // Первый запуск: берём список прямо из ADMIN_IDS
       admins = envIds;
       await this.ctx.storage.put('admins', admins);
+      return admins;
     }
-    return admins;
+    if (admins.length === 0 && envIds.length > 0) {
+      // В хранилище остался пустой кэш от старого деплоя — перезатираем из секрета
+      await this.ctx.storage.put('admins', envIds);
+      return envIds;
+    }
+    // Досинхронизация: новые ID из ADMIN_IDS добавляются в кэш,
+    // даже если список уже был создан ранее (не трогая выданные через панель)
+    const missing = envIds.filter((id) => !admins!.includes(id));
+    if (missing.length > 0) {
+      admins = [...admins!, ...missing];
+      await this.ctx.storage.put('admins', admins);
+    }
+    return admins!;
   }
 
   async isAdmin(userId: number): Promise<boolean> {
