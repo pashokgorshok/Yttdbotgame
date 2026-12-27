@@ -1,6 +1,7 @@
 import { DurableObject } from 'cloudflare:workers';
 import {
   AdminSession,
+  AutoDeleteEntry,
   BannedUser,
   ChatRecord,
   ChatSettings,
@@ -10,7 +11,7 @@ import {
   RoleBooking,
   RoleId,
 } from './types';
-import { tgCall, TgUser } from './telegram';
+import { deleteMsg, tgCall, TgUser } from './telegram';
 import { DEFAULT_SETTINGS, ROLES } from './yttdData';
 
 export class GlobalStoreDO extends DurableObject<Env> {
@@ -65,14 +66,22 @@ export class GlobalStoreDO extends DurableObject<Env> {
   }
 
   // --- Admins (доступ выдаётся вручную, без пароля) ---
+
+  // Разделители: запятая, пробел, точка с запятой — любой вариант записи работает
+  private parseAdminIds(raw?: string): number[] {
+    return (raw || '')
+      .split(/[\s,;]+/)
+      .map((s) => Number(s.trim()))
+      .filter((n) => Number.isFinite(n) && n > 0);
+  }
+
   private async getAdminList(): Promise<number[]> {
+    const envIds = this.parseAdminIds(this.env.ADMIN_IDS);
     let admins = await this.ctx.storage.get<number[]>('admins');
-    if (admins === undefined) {
-      // Первичный админ задаётся переменной ADMIN_IDS (Telegram ID через запятую)
-      admins = (this.env.ADMIN_IDS || '')
-        .split(',')
-        .map((s) => Number(s.trim()))
-        .filter((n) => Number.isFinite(n) && n > 0);
+    if (admins === undefined || (admins.length === 0 && envIds.length > 0)) {
+      // Первый запуск ИЛИ в хранилище остался пустой кэш от старого деплоя:
+      // берём список прямо из ADMIN_IDS (его теперь видно даже после смены секрета)
+      admins = envIds;
       await this.ctx.storage.put('admins', admins);
     }
     return admins;
@@ -241,6 +250,41 @@ export class GlobalStoreDO extends DurableObject<Env> {
   async listBanned(): Promise<BannedUser[]> {
     const bans = await this.getMap<BannedUser>('bans');
     return Object.values(bans).sort((a, b) => b.bannedAt - a.bannedAt);
+  }
+
+  // --- Автоудаление сообщений (правила, уведомления о входе/выходе и т.п.) ---
+  async scheduleAutoDelete(chatId: number, messageId: number, delaySec: number): Promise<void> {
+    const list = (await this.ctx.storage.get<AutoDeleteEntry[]>('autoDeletes')) || [];
+    list.push({ chatId, messageId, deleteAt: Date.now() + Math.max(5, delaySec) * 1000 });
+    await this.ctx.storage.put('autoDeletes', list);
+
+    const current = await this.ctx.storage.getAlarm();
+    const next = Math.min(...list.map((d) => d.deleteAt));
+    if (current === null || next < current) {
+      await this.ctx.storage.setAlarm(next);
+    }
+  }
+
+  async alarm(): Promise<void> {
+    try {
+      const now = Date.now();
+      const pending = (await this.ctx.storage.get<AutoDeleteEntry[]>('autoDeletes')) || [];
+      const due = pending.filter((d) => d.deleteAt <= now);
+      const rest = pending.filter((d) => d.deleteAt > now);
+
+      if (due.length > 0) {
+        await this.ctx.storage.put('autoDeletes', rest);
+        for (const d of due) {
+          await deleteMsg(this.env.BOT_TOKEN, d.chatId, d.messageId);
+        }
+      }
+
+      if (rest.length > 0) {
+        await this.ctx.storage.setAlarm(Math.min(...rest.map((d) => d.deleteAt)));
+      }
+    } catch (err) {
+      console.error('AutoDelete alarm error:', err);
+    }
   }
 
   // --- Stats ---
