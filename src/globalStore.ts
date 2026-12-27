@@ -3,9 +3,11 @@ import {
   AdminSession,
   AutoDeleteEntry,
   BannedUser,
+  ChatActivity,
   ChatRecord,
   ChatSettings,
   Env,
+  MemberRecord,
   PlayerStat,
   PmUserRecord,
   RoleBooking,
@@ -76,21 +78,19 @@ export class GlobalStoreDO extends DurableObject<Env> {
   }
 
   private async getAdminList(): Promise<number[]> {
-    const envIds = this.parseAdminIds(this.env.ADMIN_IDS);
+    // Отозванные через панель ID не должны возвращаться из ADMIN_IDS
+    const revoked = (await this.ctx.storage.get<number[]>('revokedAdmins')) || [];
+    const envIds = this.parseAdminIds(this.env.ADMIN_IDS).filter((id) => !revoked.includes(id));
     let admins = await this.ctx.storage.get<number[]>('admins');
     if (admins === undefined) {
-      // Первый запуск: берём список прямо из ADMIN_IDS
       admins = envIds;
       await this.ctx.storage.put('admins', admins);
       return admins;
     }
     if (admins.length === 0 && envIds.length > 0) {
-      // В хранилище остался пустой кэш от старого деплоя — перезатираем из секрета
       await this.ctx.storage.put('admins', envIds);
       return envIds;
     }
-    // Досинхронизация: новые ID из ADMIN_IDS добавляются в кэш,
-    // даже если список уже был создан ранее (не трогая выданные через панель)
     const missing = envIds.filter((id) => !admins!.includes(id));
     if (missing.length > 0) {
       admins = [...admins!, ...missing];
@@ -113,6 +113,8 @@ export class GlobalStoreDO extends DurableObject<Env> {
   }
 
   async grantAdmin(userId: number): Promise<boolean> {
+    const revoked = (await this.ctx.storage.get<number[]>('revokedAdmins')) || [];
+    await this.ctx.storage.put('revokedAdmins', revoked.filter((id) => id !== userId));
     const admins = await this.getAdminList();
     if (admins.includes(userId)) return false;
     admins.push(userId);
@@ -123,6 +125,8 @@ export class GlobalStoreDO extends DurableObject<Env> {
   async revokeAdmin(userId: number): Promise<boolean> {
     const admins = await this.getAdminList();
     if (!admins.includes(userId)) return false;
+    const revoked = (await this.ctx.storage.get<number[]>('revokedAdmins')) || [];
+    await this.ctx.storage.put('revokedAdmins', [...revoked, userId]);
     await this.ctx.storage.put(
       'admins',
       admins.filter((id) => id !== userId)
@@ -163,9 +167,50 @@ export class GlobalStoreDO extends DurableObject<Env> {
       (await this.ctx.storage.get<Record<string, RoleBooking>>('roleBookings')) || {};
     const prev: RoleBooking = saved[roleId] || { status: 'free', updatedAt: 0 };
     const next: RoleBooking = { ...prev, ...patch, updatedAt: Date.now() };
+    // Освободили роль — забываем, кто её занимал
+    if (patch.status === 'free') {
+      delete next.holder;
+      delete next.holderId;
+    }
     saved[roleId] = next;
     await this.ctx.storage.put('roleBookings', saved);
     return next;
+  }
+
+  // --- Активность участников (для «Чистки») ---
+  private async getActivity(chatId: number): Promise<ChatActivity> {
+    return (
+      (await this.ctx.storage.get<ChatActivity>(`activity:${chatId}`)) || { members: {}, weeks: {} }
+    );
+  }
+
+  /** weekKey задан — засчитываем сообщение, иначе только запоминаем участника */
+  async trackMember(chatId: number, member: MemberRecord, weekKey?: string): Promise<void> {
+    const data = await this.getActivity(chatId);
+    const id = String(member.id);
+    data.members[id] = member;
+    if (weekKey) {
+      const week = data.weeks[weekKey] || {};
+      week[id] = (week[id] || 0) + 1;
+      data.weeks[weekKey] = week;
+      // Храним последние 8 недель
+      for (const old of Object.keys(data.weeks).sort().slice(0, -8)) delete data.weeks[old];
+    }
+    await this.ctx.storage.put(`activity:${chatId}`, data);
+  }
+
+  async removeMember(chatId: number, userId: number): Promise<void> {
+    const data = await this.getActivity(chatId);
+    delete data.members[String(userId)];
+    await this.ctx.storage.put(`activity:${chatId}`, data);
+  }
+
+  async getWeekActivity(
+    chatId: number,
+    weekKey: string
+  ): Promise<{ members: MemberRecord[]; counts: Record<string, number> }> {
+    const data = await this.getActivity(chatId);
+    return { members: Object.values(data.members), counts: data.weeks[weekKey] || {} };
   }
 
   // --- Chats & Settings ---
@@ -178,7 +223,8 @@ export class GlobalStoreDO extends DurableObject<Env> {
       : {
           chatId,
           title: title || `Chat ${chatId}`,
-          approved: true,
+          // При включённом вайтлисте новый чат ждёт одобрения
+          approved: !(await this.getWhitelistOnly()),
           settings: { ...DEFAULT_SETTINGS },
           gamesPlayed: 0,
           lastActive: Date.now(),
@@ -282,17 +328,18 @@ export class GlobalStoreDO extends DurableObject<Env> {
       const now = Date.now();
       const pending = (await this.ctx.storage.get<AutoDeleteEntry[]>('autoDeletes')) || [];
       const due = pending.filter((d) => d.deleteAt <= now);
-      const rest = pending.filter((d) => d.deleteAt > now);
 
       if (due.length > 0) {
-        await this.ctx.storage.put('autoDeletes', rest);
+        await this.ctx.storage.put('autoDeletes', pending.filter((d) => d.deleteAt > now));
         for (const d of due) {
           await deleteMsg(this.env.BOT_TOKEN, d.chatId, d.messageId);
         }
       }
 
-      if (rest.length > 0) {
-        await this.ctx.storage.setAlarm(Math.min(...rest.map((d) => d.deleteAt)));
+      // Перечитываем: пока удаляли, могли добавиться новые записи
+      const left = (await this.ctx.storage.get<AutoDeleteEntry[]>('autoDeletes')) || [];
+      if (left.length > 0) {
+        await this.ctx.storage.setAlarm(Math.min(...left.map((d) => d.deleteAt)));
       }
     } catch (err) {
       console.error('AutoDelete alarm error:', err);

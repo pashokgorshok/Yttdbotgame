@@ -1,8 +1,8 @@
 import { Env } from './types';
 import { esc } from './telegram';
 
-// Модель Gemini. При необходимости замените на 'gemini-2.5-flash' или 'gemini-2.5-pro'
-const GEMINI_MODEL = 'gemini-2.0-flash';
+// gemini-2.0-flash отключён 1 июня 2026
+const GEMINI_MODEL = 'gemini-3.8-flash';
 
 const SYSTEM_PROMPT =
   'Ты — ИИ-помощник в Telegram-боте игры по мотивам Your Turn To Die (YTTD). ' +
@@ -36,7 +36,8 @@ export async function askGemini(env: Env, question: string): Promise<string> {
         body: JSON.stringify({
           systemInstruction: { parts: [{ text: SYSTEM_PROMPT }] },
           contents: [{ role: 'user', parts: [{ text: question.slice(0, 2000) }] }],
-          generationConfig: { temperature: 0.7, maxOutputTokens: 1024 },
+          // Запас под «размышления» модели, чтобы ответ не обрезался
+          generationConfig: { maxOutputTokens: 4096 },
         }),
       }
     );

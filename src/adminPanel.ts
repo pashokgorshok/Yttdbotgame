@@ -8,6 +8,7 @@ import {
   esc,
   sendMsg,
 } from './telegram';
+import { renderCleanup, renderNorm } from './cleanup';
 
 const ROLE_STATUS: Record<RoleBookingStatus, { emoji: string; label: string }> = {
   free: { emoji: '', label: 'Свободно' },
@@ -48,6 +49,7 @@ export async function renderAdminHome(env: Env, userId: number, editMsgId?: numb
       `🎮 <b>Режим:</b> ${chat.settings.mode === 'mafia' ? '🔪 Мафия YTTD' : '🃏 Канон Основная Игра'}\n` +
       `🗳 <b>Голосование:</b> ${chat.settings.openVote ? 'Открытое' : 'Тайное'}\n` +
       `⏱ <b>Таймеры:</b> Ночь ${chat.settings.nightSec}с · День ${chat.settings.daySec}с · Голос ${chat.settings.voteSec}с · Мин. ${chat.settings.minPlayers} чел.\n` +
+      `📌 <b>Норма за неделю:</b> ${chat.settings.weeklyNorm || 'не задана'}\n` +
       `📡 <b>Текущая игра:</b> ${statusLine}`;
   }
 
@@ -76,6 +78,10 @@ export async function renderAdminHome(env: Env, userId: number, editMsgId?: numb
     [
       { text: '🎭 Запись ролей', callback_data: 'adm:roles' },
       { text: '👥 Доступ', callback_data: 'adm:access' },
+    ],
+    [
+      { text: '🧹 Чистка', callback_data: 'adm:clean:0' },
+      { text: '📌 Норма', callback_data: 'adm:norm' },
     ],
     [
       { text: '📊 Статистика чата', callback_data: 'adm:stats' },
@@ -195,6 +201,25 @@ export async function handleAdminInput(env: Env, msg: TgMessage): Promise<boolea
     await renderAdminHome(env, userId);
     return true;
   }
+  // Любая другая команда отменяет ввод и выполняется как команда
+  if (text.startsWith('/')) {
+    await global.setAdminSession(userId, { ...session, awaitingInput: undefined, pendingRoleId: undefined });
+    return false;
+  }
+
+  if (session.awaitingInput === 'norm') {
+    const value = Number(text);
+    if (!Number.isInteger(value) || value < 1 || value > 100000) {
+      await sendMsg(env.BOT_TOKEN, userId, '⚠️ Введите целое число от 1 до 100000 (или /cancel).');
+      return true;
+    }
+    await global.setAdminSession(userId, { ...session, awaitingInput: undefined });
+    if (session.selectedChatId) {
+      await global.updateChatSettings(session.selectedChatId, { weeklyNorm: value });
+    }
+    await renderNorm(env, userId);
+    return true;
+  }
 
   if (session.awaitingInput === 'broadcast') {
     if (!session.selectedChatId) {
@@ -312,17 +337,32 @@ export async function handleAdminInput(env: Env, msg: TgMessage): Promise<boolea
 
   if (session.awaitingInput === 'roleholder') {
     const roleId = session.pendingRoleId;
+    const fwdUser = msg.forward_origin?.sender_user || msg.forward_from;
+    const holder = fwdUser
+      ? fwdUser.username
+        ? `@${fwdUser.username}`
+        : fwdUser.first_name
+      : text.slice(0, 64);
+    if (!holder) {
+      await sendMsg(env.BOT_TOKEN, userId, '⚠️ Пришлите @username, ID или перешлите сообщение (/cancel).');
+      return true;
+    }
     await global.setAdminSession(userId, {
       ...session,
       awaitingInput: undefined,
       pendingRoleId: undefined,
     });
     if (roleId && ROLES[roleId]) {
-      await global.setRoleBooking(roleId, { holder: text.slice(0, 64) });
+      const current = (await global.getRoleBookings())[roleId];
+      await global.setRoleBooking(roleId, {
+        holder,
+        holderId: fwdUser?.id,
+        status: current.status === 'free' ? 'taken' : current.status,
+      });
       await sendMsg(
         env.BOT_TOKEN,
         userId,
-        `✍️ Записал за роль «${esc(ROLES[roleId].name)}»: <i>${esc(text.slice(0, 64))}</i>`
+        `✍️ Записал за роль «${esc(ROLES[roleId].name)}»: <i>${esc(holder)}</i>`
       );
       await renderRoleBookings(env, userId);
     } else {
@@ -347,14 +387,55 @@ export async function handleAdminCallback(
     return;
   }
 
-  const session = await global.getAdminSession(userId);
+  let session = await global.getAdminSession(userId);
+  // Нажатие любой кнопки (в т.ч. «Отмена») сбрасывает незаконченный ввод
+  if (session.awaitingInput) {
+    session = { ...session, awaitingInput: undefined, pendingRoleId: undefined };
+    await global.setAdminSession(userId, session);
+  }
   const parts = data.split(':');
   const cmd = parts[1];
 
   if (cmd === 'home') {
-    await global.setAdminSession(userId, { ...session, awaitingInput: undefined, pendingRoleId: undefined });
     await answerCb(env.BOT_TOKEN, cbId);
     await renderAdminHome(env, userId, msgId);
+    return;
+  }
+
+  if (cmd === 'clean') {
+    await answerCb(env.BOT_TOKEN, cbId);
+    await renderCleanup(env, userId, msgId, parts[2] === '1' ? 1 : 0);
+    return;
+  }
+
+  if (cmd === 'norm') {
+    await answerCb(env.BOT_TOKEN, cbId);
+    await renderNorm(env, userId, msgId);
+    return;
+  }
+
+  if ((cmd === 'nd' || cmd === 'norm_off') && session.selectedChatId) {
+    const s = await global.getChatSettings(session.selectedChatId);
+    const next =
+      cmd === 'norm_off'
+        ? 0
+        : Math.max(0, Math.min(100000, (s.weeklyNorm || 0) + Number(parts[2])));
+    await global.updateChatSettings(session.selectedChatId, { weeklyNorm: next });
+    await answerCb(env.BOT_TOKEN, cbId, next ? `Норма: ${next}` : 'Норма убрана');
+    await renderNorm(env, userId, msgId);
+    return;
+  }
+
+  if (cmd === 'norm_ask') {
+    await global.setAdminSession(userId, { ...session, awaitingInput: 'norm' });
+    await answerCb(env.BOT_TOKEN, cbId);
+    await editMsg(
+      env.BOT_TOKEN,
+      userId,
+      msgId!,
+      '✍️ Отправьте норму за неделю — количество сообщений (или /cancel):',
+      [[{ text: '❌ Отмена', callback_data: 'adm:norm' }]]
+    );
     return;
   }
 
@@ -404,7 +485,7 @@ export async function handleAdminCallback(
       env.BOT_TOKEN,
       userId,
       msgId!,
-      `✍️ Роль: <b>${esc(ROLES[roleId].name)}</b>\nОтправьте имя или @username того, кто её занимает (или /cancel):`,
+      `✍️ Роль: <b>${esc(ROLES[roleId].name)}</b>\nОтправьте @username, ID или перешлите сообщение того, кто её занимает (или /cancel):`,
       [[{ text: '❌ Отмена', callback_data: `adm:role:${roleId}` }]]
     );
     return;
