@@ -69,11 +69,13 @@ export interface AdminSession {
     | 'unban'
     | 'grant'
     | 'revoke'
-    | 'roleholder'
     | 'rules'
     | 'norm'
-    | 'gemini';
-  pendingRoleId?: RoleId;
+    | 'gemini'
+    | 'cholder'
+    | 'addchar';
+  /** Персонаж «Записи ролей», для которого ждём ввод (кто занял) */
+  pendingClaimId?: string;
 }
 
 /** Иерархия доступа к админ-панели */
