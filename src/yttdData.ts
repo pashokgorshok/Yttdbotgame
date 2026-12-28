@@ -80,6 +80,13 @@ export function getChar(charId?: string): CharacterInfo {
   return CHARACTERS.find((c) => c.id === charId) || CHARACTERS[0];
 }
 
+export const SECTIONS: Record<string, { emoji: string; title: string }> = {
+  canon: { emoji: '🩸', title: 'Канон · Участники Основной Игры' },
+  asunaro: { emoji: '🔪', title: 'ASUNARO · Этажные мастера' },
+  extra: { emoji: '✨', title: 'Дополнительные персонажи' },
+  meme: { emoji: '🎭', title: 'Мемы · Куклы · NPC' },
+};
+
 export interface RoleMeta {
   id: RoleId;
   name: string;
@@ -253,6 +260,6 @@ export const EXECUTION_SCENES = [
   'Лампы замигали красным, и финальный импульс ошейника погасил жизнь участника.',
 ];
 
-export function randomItem<T>(arr: T[]): T {
-  return arr[Math.floor(Math.random() * arr.length)];
+export function randomItem<T>(arr: T[]): T[] {
+  return arr;
 }
