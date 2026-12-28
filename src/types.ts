@@ -28,6 +28,7 @@ export interface Env {
   ADMIN_PASSWORD?: string;
   ADMIN_IDS?: string;
   GEMINI_API_KEY?: string;
+  GEMINI_MODEL?: string;
   WEBHOOK_SECRET?: string;
   GLOBAL_STORE: DurableObjectNamespace<import('./globalStore').GlobalStoreDO>;
   GAME_ROOM: DurableObjectNamespace<import('./gameRoom').GameRoomDO>;
