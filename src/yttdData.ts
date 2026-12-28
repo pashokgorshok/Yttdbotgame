@@ -1,4 +1,4 @@
-import { ChatSettings, FloorMasterId, RoleId } from './types';
+import { ChatSettings, FloorMasterId, RoleBookingStatus, RoleId } from './types';
 
 export const DEFAULT_SETTINGS: ChatSettings = {
   floorMaster: 'miley',
@@ -79,6 +79,68 @@ export const CHARACTERS: CharacterInfo[] = [
 export function getChar(charId?: string): CharacterInfo {
   return CHARACTERS.find((c) => c.id === charId) || CHARACTERS[0];
 }
+
+/** Группы персонажей в «Записи ролей» админ-панели */
+export const CLAIM_GROUPS: { key: string; emoji: string; title: string; ids: string[] }[] = [
+  {
+    key: 'victims',
+    emoji: '🩸',
+    title: 'Жертвы игр',
+    ids: [
+      'sara', 'joe', 'keiji', 'kanna', 'qtaro', 'shin', 'reko', 'nao', 'kai', 'gin',
+      'mishima', 'alice', 'ranmaru', 'mai', 'hinako', 'hayasaka', 'kurumada', 'anzu', 'kugie', 'megumi',
+    ],
+  },
+  {
+    key: 'masters',
+    emoji: '🔪',
+    title: 'Мастера этажей',
+    ids: ['miley', 'ranger', 'safalin', 'gashu', 'midori', 'meister'],
+  },
+  {
+    key: 'other',
+    emoji: '✨',
+    title: 'Другое',
+    ids: [
+      'maple', 'meow', 'ai_shin', 'urushin', 'sei', 'ryoko', 'jin', 'toko',
+      'stronghold', 'ryu', 'klubnichka', 'dancing_doll', 'mr_police', 'botsun',
+      'kobushi', 'grusem', 'kuro', 'sara_father', 'babuyobidu', 'pidori',
+    ],
+  },
+];
+
+/** Стартовые статусы персонажей в «Записи ролей» (💍 занято · 🌚 забронирован · 🪡 админ) */
+export const DEFAULT_CLAIMS: Record<string, RoleBookingStatus> = {
+  keiji: 'taken',
+  kanna: 'taken',
+  qtaro: 'taken',
+  shin: 'admin',
+  kai: 'admin',
+  gin: 'taken',
+  mishima: 'taken',
+  alice: 'admin',
+  ranmaru: 'taken',
+  hinako: 'taken',
+  hayasaka: 'taken',
+  kurumada: 'taken',
+  anzu: 'admin',
+  megumi: 'taken',
+  safalin: 'taken',
+  midori: 'admin',
+  meister: 'taken',
+  maple: 'taken',
+  ai_shin: 'taken',
+  sei: 'taken',
+  ryoko: 'taken',
+  ryu: 'taken',
+  mr_police: 'taken',
+  botsun: 'taken',
+  kobushi: 'taken',
+  grusem: 'taken',
+  sara_father: 'taken',
+  babuyobidu: 'taken',
+  pidori: 'taken',
+};
 
 export const SECTIONS: Record<string, { emoji: string; title: string }> = {
   canon: { emoji: '🩸', title: 'Канон · Участники Основной Игры' },
