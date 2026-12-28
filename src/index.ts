@@ -232,6 +232,19 @@ async function handleUpdate(env: Env, update: TgUpdate): Promise<void> {
 
       if (data.startsWith('setchar:')) {
         const [, chatIdStr, charId] = data.split(':');
+        // Персонаж занят (💍/🌚/🪡 в «Записи ролей» или выбрал другой игрок) — окно уведомления
+        const owner = await global.getClaimOwner(charId, user.id);
+        if (owner) {
+          const taken = getChar(charId);
+          const who = owner.name;
+          await answerCb(
+            env.BOT_TOKEN,
+            cb.id,
+            `⛔ Персонаж ${taken.emoji} ${taken.name} уже занят: ${who}`,
+            true
+          );
+          return;
+        }
         await global.setFavoriteChar(user.id, charId);
         let msgText = `🎭 <b>Персонаж сохранён</b>`;
         const cid = Number(chatIdStr);
