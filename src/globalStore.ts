@@ -1,5 +1,6 @@
 import { DurableObject } from 'cloudflare:workers';
 import {
+  AdminRole,
   AdminSession,
   AutoDeleteEntry,
   BannedUser,
@@ -12,6 +13,7 @@ import {
   PmUserRecord,
   RoleBooking,
   RoleId,
+  WarnRecord,
 } from './types';
 import { deleteMsg, tgCall, TgUser } from './telegram';
 import { DEFAULT_SETTINGS, ROLES } from './yttdData';
@@ -67,6 +69,30 @@ export class GlobalStoreDO extends DurableObject<Env> {
     return map[String(userId)]?.favoriteCharId;
   }
 
+  /** Все выбранные персонажи сразу: userId -> charId (для «Чистки» и /info) */
+  async getFavoriteChars(): Promise<Record<string, string>> {
+    const map = await this.getMap<PmUserRecord>('pmUsers');
+    const out: Record<string, string> = {};
+    for (const [id, rec] of Object.entries(map)) {
+      if (rec.favoriteCharId) out[id] = rec.favoriteCharId;
+    }
+    return out;
+  }
+
+  /** id последней карточки выбора персонажа — её редактируем, чтобы не копился столбик */
+  async getCharPickMsgId(userId: number): Promise<number | undefined> {
+    const map = await this.getMap<PmUserRecord>('pmUsers');
+    return map[String(userId)]?.charPickMsgId;
+  }
+
+  async setCharPickMsgId(userId: number, messageId: number): Promise<void> {
+    const map = await this.getMap<PmUserRecord>('pmUsers');
+    const prev = map[String(userId)] || { id: userId, firstName: 'Игрок' };
+    prev.charPickMsgId = messageId;
+    map[String(userId)] = prev;
+    await this.ctx.storage.put('pmUsers', map);
+  }
+
   // --- Admins (доступ выдаётся вручную, без пароля) ---
 
   // Разделители: запятая, пробел, точка с запятой — любой вариант записи работает
@@ -103,22 +129,54 @@ export class GlobalStoreDO extends DurableObject<Env> {
     return (await this.getAdminList()).includes(userId);
   }
 
-  async listAdmins(): Promise<{ id: number; name?: string }[]> {
+  /**
+   * Статус админа: owner > admin > mod.
+   * Админы из ADMIN_IDS считаются владельцами, выданные через панель — по записи.
+   */
+  async getAdminRole(userId: number): Promise<AdminRole | null> {
     const admins = await this.getAdminList();
-    const pmUsers = await this.getMap<PmUserRecord>('pmUsers');
-    return admins.map((id) => ({
-      id,
-      name: pmUsers[String(id)]?.firstName || pmUsers[String(id)]?.username,
-    }));
+    if (!admins.includes(userId)) return null;
+    const roles = await this.getMap<AdminRole>('adminRoles');
+    if (roles[String(userId)]) return roles[String(userId)];
+    const revoked = (await this.ctx.storage.get<number[]>('revokedAdmins')) || [];
+    const envIds = this.parseAdminIds(this.env.ADMIN_IDS).filter((id) => !revoked.includes(id));
+    return envIds.includes(userId) ? 'owner' : 'admin';
   }
 
-  async grantAdmin(userId: number): Promise<boolean> {
+  async setAdminRole(userId: number, role: AdminRole): Promise<void> {
+    const roles = await this.getMap<AdminRole>('adminRoles');
+    roles[String(userId)] = role;
+    await this.ctx.storage.put('adminRoles', roles);
+  }
+
+  async listAdmins(): Promise<{ id: number; name?: string; role: AdminRole }[]> {
+    const admins = await this.getAdminList();
+    const pmUsers = await this.getMap<PmUserRecord>('pmUsers');
+    const out: { id: number; name?: string; role: AdminRole }[] = [];
+    for (const id of admins) {
+      const role = (await this.getAdminRole(id)) || 'admin';
+      out.push({
+        id,
+        role,
+        name: pmUsers[String(id)]?.firstName || pmUsers[String(id)]?.username,
+      });
+    }
+    // Владельцы сверху
+    const order: AdminRole[] = ['owner', 'admin', 'mod'];
+    return out.sort((a, b) => order.indexOf(a.role) - order.indexOf(b.role));
+  }
+
+  async grantAdmin(userId: number, role: AdminRole = 'admin'): Promise<boolean> {
     const revoked = (await this.ctx.storage.get<number[]>('revokedAdmins')) || [];
     await this.ctx.storage.put('revokedAdmins', revoked.filter((id) => id !== userId));
     const admins = await this.getAdminList();
-    if (admins.includes(userId)) return false;
+    if (admins.includes(userId)) {
+      await this.setAdminRole(userId, role);
+      return false;
+    }
     admins.push(userId);
     await this.ctx.storage.put('admins', admins);
+    await this.setAdminRole(userId, role);
     return true;
   }
 
@@ -131,6 +189,9 @@ export class GlobalStoreDO extends DurableObject<Env> {
       'admins',
       admins.filter((id) => id !== userId)
     );
+    const roles = await this.getMap<AdminRole>('adminRoles');
+    delete roles[String(userId)];
+    await this.ctx.storage.put('adminRoles', roles);
     await this.setAdminSession(userId, {});
     return true;
   }
@@ -285,6 +346,21 @@ export class GlobalStoreDO extends DurableObject<Env> {
     return Boolean(chat?.approved);
   }
 
+  // --- Отключение чатов (из админ-панели, навсегда) ---
+  async setChatDisabled(chatId: number, disabled: boolean): Promise<void> {
+    const chats = await this.getMap<ChatRecord>('chats');
+    const key = String(chatId);
+    if (chats[key]) {
+      chats[key].disabled = disabled;
+      await this.ctx.storage.put('chats', chats);
+    }
+  }
+
+  async isChatDisabled(chatId: number): Promise<boolean> {
+    const chat = await this.getChat(chatId);
+    return Boolean(chat?.disabled);
+  }
+
   // --- Banlist ---
   async banUser(userId: number, name?: string, reason?: string): Promise<void> {
     const bans = await this.getMap<BannedUser>('bans');
@@ -308,6 +384,35 @@ export class GlobalStoreDO extends DurableObject<Env> {
   async listBanned(): Promise<BannedUser[]> {
     const bans = await this.getMap<BannedUser>('bans');
     return Object.values(bans).sort((a, b) => b.bannedAt - a.bannedAt);
+  }
+
+  // --- Предупреждения (варны) ---
+  async addWarn(chatId: number, userId: number, reason?: string): Promise<WarnRecord> {
+    const map = await this.getMap<Record<string, WarnRecord>>('warns');
+    const chatMap = map[String(chatId)] || {};
+    const rec = chatMap[String(userId)] || { count: 0, reasons: [], updatedAt: 0 };
+    rec.count += 1;
+    if (reason) rec.reasons.push(reason.slice(0, 100));
+    rec.updatedAt = Date.now();
+    chatMap[String(userId)] = rec;
+    map[String(chatId)] = chatMap;
+    await this.ctx.storage.put('warns', map);
+    return rec;
+  }
+
+  async getWarns(chatId: number, userId: number): Promise<WarnRecord> {
+    const map = await this.getMap<Record<string, WarnRecord>>('warns');
+    return map[String(chatId)]?.[String(userId)] || { count: 0, reasons: [], updatedAt: 0 };
+  }
+
+  async resetWarns(chatId: number, userId: number): Promise<boolean> {
+    const map = await this.getMap<Record<string, WarnRecord>>('warns');
+    const chatMap = map[String(chatId)];
+    if (!chatMap || !chatMap[String(userId)]) return false;
+    delete chatMap[String(userId)];
+    map[String(chatId)] = chatMap;
+    await this.ctx.storage.put('warns', map);
+    return true;
   }
 
   // --- Автоудаление сообщений (правила, уведомления о входе/выходе и т.п.) ---
@@ -386,5 +491,11 @@ export class GlobalStoreDO extends DurableObject<Env> {
     return Object.values(chatStats)
       .sort((a, b) => b.wins - a.wins || a.games - b.games)
       .slice(0, 15);
+  }
+
+  /** Статистика одного участника чата (для /info) */
+  async getUserStat(chatId: number, userId: number): Promise<PlayerStat | null> {
+    const allStats = await this.getMap<Record<string, PlayerStat>>('stats');
+    return allStats[String(chatId)]?.[String(userId)] || null;
   }
 }
