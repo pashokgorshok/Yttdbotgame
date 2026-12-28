@@ -1,14 +1,16 @@
-import { Env, FloorMasterId, RoleBookingStatus, RoleId } from './types';
+import { AdminRole, AdminSession, Env, FloorMasterId, RoleBookingStatus, RoleId } from './types';
 import { FLOOR_MASTERS, ROLES } from './yttdData';
 import {
   InlineButton,
   TgMessage,
   answerCb,
+  deleteMsg,
   editMsg,
   esc,
   sendMsg,
 } from './telegram';
 import { renderCleanup, renderNorm } from './cleanup';
+import { askGeminiAdmin } from './gemini';
 
 const ROLE_STATUS: Record<RoleBookingStatus, { emoji: string; label: string }> = {
   free: { emoji: '', label: 'Свободно' },
@@ -21,6 +23,56 @@ function statusLabel(status: RoleBookingStatus): string {
   const st = ROLE_STATUS[status];
   return st.emoji ? `${st.emoji} ${st.label}` : st.label;
 }
+
+// --- Статусы админ-состава ---
+const ROLE_RANK: Record<AdminRole, number> = { mod: 1, admin: 2, owner: 3 };
+
+const ROLE_META: Record<AdminRole, { emoji: string; label: string }> = {
+  owner: { emoji: '👑', label: 'Владелец' },
+  admin: { emoji: '🛡', label: 'Админ' },
+  mod: { emoji: '🧹', label: 'Модератор' },
+};
+
+function roleLabel(role: AdminRole): string {
+  const m = ROLE_META[role];
+  return `${m.emoji} ${m.label}`;
+}
+
+/** Проверка минимального статуса админа */
+async function hasRole(
+  global: DurableObjectStub<import('./globalStore').GlobalStoreDO>,
+  userId: number,
+  min: AdminRole
+): Promise<boolean> {
+  const role = await global.getAdminRole(userId);
+  return role !== null && ROLE_RANK[role] >= ROLE_RANK[min];
+}
+
+/** Краткий гайд по админ-панели (кнопка «❓ Гайд по панели») */
+const GUIDE_TEXT =
+  `❓ <b>Краткий гайд по терминалу ASUNARO</b>\n\n` +
+  `<b>Статусы админ-состава:</b>\n` +
+  `👑 <b>Владелец</b> — всё, включая «👥 Доступ» и отключение чатов\n` +
+  `🛡 <b>Админ</b> — настройки, игра, рассылки, чистка, норма\n` +
+  `🧹 <b>Модератор</b> — бан-лист, объявления, варны, репорты, Gemini\n\n` +
+  `<b>Начало работы:</b>\n` +
+  `1. Добавьте бота во флуд и сделайте его админом (право «Удаление сообщений»).\n` +
+  `2. Напишите в чате <code>/bind</code> — чат привяжется к панели.\n` +
+  `3. В «💬 Выбрать чат» выберите чат и одобрите допуск.\n` +
+  `4. Выдайте доступ составу: «👥 Доступ» → «➕ Выдать доступ» (ID или пересланное сообщение), затем кнопками 👑/🛡/🧹 задайте статус.\n\n` +
+  `<b>Частые действия:</b>\n` +
+  `• <code>/newgame</code> в чате — набор на игру.\n` +
+  `• «📢 Голос Флор-мастера» — объявление в выбранный чат; «📣 Во все чаты» — рассылка всюду.\n` +
+  `• «🚫 Бан-лист» — бан по ID или пересланному сообщению нарушителя.\n` +
+  `• В чате: ответ <code>/warn</code> — предупреждение (3/3 — сигнал к бану), <code>/warns</code>, <code>/resetwarns</code>, <code>/purge N</code> — удалить N последних сообщений, <code>/info</code> — карточка участника.\n` +
+  `• <code>/report</code> в ответ на сообщение — репорт придёт в ЛС всем админам (с самим сообщением).\n\n` +
+  `<b>Персонажи и норма:</b>\n` +
+  `• Игроки выбирают персонажа через /char в ЛС бота — выбор запоминается и виден в «🧹 Чистка» рядом с активностью.\n` +
+  `• «📌 Норма» — недельная норма по сообщениям (пн–вс, МСК), показывается внизу /rules.\n\n` +
+  `<b>Чаты:</b>\n` +
+  `• «⛔ Отключить навсегда» — бот полностью перестаёт реагировать в этом чате.\n` +
+  `• «✉️ Написать в чат» — сообщение от имени админ-состава.\n\n` +
+  `<b>Gemini:</b> «🤖 Спросить Gemini» или <code>/ai</code> в ЛС — ИИ знает всю панель и подскажет, что нажать.`;
 
 export async function renderAdminHome(env: Env, userId: number, editMsgId?: number): Promise<void> {
   const global = env.GLOBAL_STORE.get(env.GLOBAL_STORE.idFromName('global'));
@@ -45,6 +97,7 @@ export async function renderAdminHome(env: Env, userId: number, editMsgId?: numb
     chatInfo =
       `💬 <b>Чат:</b> ${esc(chat.title)} (<code>${chat.chatId}</code>)\n` +
       `🔐 <b>Статус допуска:</b> ${chat.approved ? '✅ Одобрен' : '⛔ Не одобрен'}\n` +
+      `🚫 <b>Чат отключён:</b> ${chat.disabled ? '⚠️ ДА — бот его молча игнорирует' : 'Нет'}\n` +
       `${fm.emoji} <b>Ведущий:</b> ${fm.name}\n` +
       `🎮 <b>Режим:</b> ${chat.settings.mode === 'mafia' ? '🔪 Мафия YTTD' : '🃏 Канон Основная Игра'}\n` +
       `🗳 <b>Голосование:</b> ${chat.settings.openVote ? 'Открытое' : 'Тайное'}\n` +
@@ -73,11 +126,15 @@ export async function renderAdminHome(env: Env, userId: number, editMsgId?: numb
     ],
     [
       { text: '📢 Голос Флор-мастера', callback_data: 'adm:broadcast' },
-      { text: '🚫 Бан-лист', callback_data: 'adm:bans' },
+      { text: '📣 Во все чаты', callback_data: 'adm:broadcast_all' },
     ],
     [
+      { text: '🚫 Бан-лист', callback_data: 'adm:bans' },
       { text: '🎭 Запись ролей', callback_data: 'adm:roles' },
+    ],
+    [
       { text: '👥 Доступ', callback_data: 'adm:access' },
+      { text: '🤖 Спросить Gemini', callback_data: 'adm:gemini_ask' },
     ],
     [
       { text: '🧹 Чистка', callback_data: 'adm:clean:0' },
@@ -87,6 +144,7 @@ export async function renderAdminHome(env: Env, userId: number, editMsgId?: numb
       { text: '📊 Статистика чата', callback_data: 'adm:stats' },
       { text: `🔐 Вайтлист: ${wl ? 'ВКЛ' : 'ВЫКЛ'}`, callback_data: 'adm:toggle_wl' },
     ],
+    [{ text: '❓ Гайд по панели', callback_data: 'adm:guide' }],
     [{ text: '🔒 Закрыть терминал', callback_data: 'adm:logout' }],
   ];
 
@@ -207,6 +265,30 @@ export async function handleAdminInput(env: Env, msg: TgMessage): Promise<boolea
     return false;
   }
 
+  // Разграничение прав по статусу админа
+  const inputMinRole: Partial<Record<NonNullable<AdminSession['awaitingInput']>, AdminRole>> = {
+    grant: 'owner',
+    revoke: 'owner',
+    broadcast_all: 'admin',
+    chatmsg: 'admin',
+    roleholder: 'admin',
+    norm: 'admin',
+    broadcast: 'mod',
+    ban: 'mod',
+    unban: 'mod',
+    gemini: 'mod',
+  };
+  const needRole = inputMinRole[session.awaitingInput];
+  if (needRole && !(await hasRole(global, userId, needRole))) {
+    await global.setAdminSession(userId, { ...session, awaitingInput: undefined, pendingRoleId: undefined });
+    await sendMsg(
+      env.BOT_TOKEN,
+      userId,
+      `⛔ Ваш статус (${roleLabel((await global.getAdminRole(userId)) || 'mod')}) не позволяет это действие. Нужен минимум: ${roleLabel(needRole)}.`
+    );
+    return true;
+  }
+
   if (session.awaitingInput === 'norm') {
     const value = Number(text);
     if (!Number.isInteger(value) || value < 1 || value > 100000) {
@@ -238,6 +320,49 @@ export async function handleAdminInput(env: Env, msg: TgMessage): Promise<boolea
       await sendMsg(env.BOT_TOKEN, userId, '✅ Объявление доставлено во флуд!');
     }
     await global.setAdminSession(userId, { ...session, awaitingInput: undefined });
+    await renderAdminHome(env, userId);
+    return true;
+  }
+
+  if (session.awaitingInput === 'gemini') {
+    await global.setAdminSession(userId, { ...session, awaitingInput: undefined });
+    const thinking = await sendMsg(env.BOT_TOKEN, userId, '🤖 Спрашиваю Gemini (с полной инструкцией панели)...');
+    const answer = await askGeminiAdmin(env, text);
+    if (thinking) await deleteMsg(env.BOT_TOKEN, userId, thinking.message_id);
+    await sendMsg(env.BOT_TOKEN, userId, answer);
+    return true;
+  }
+
+  if (session.awaitingInput === 'chatmsg') {
+    await global.setAdminSession(userId, { ...session, awaitingInput: undefined });
+    if (!session.selectedChatId) {
+      await sendMsg(env.BOT_TOKEN, userId, '⚠️ Сначала выберите чат.');
+    } else {
+      const adminName = msg.from?.first_name || 'админ';
+      await sendMsg(
+        env.BOT_TOKEN,
+        session.selectedChatId,
+        `📨 <b>Сообщение от админ-состава</b> (${esc(adminName)}):\n<blockquote>${esc(text)}</blockquote>`
+      );
+      await sendMsg(env.BOT_TOKEN, userId, '✅ Сообщение доставлено в чат!');
+    }
+    await renderAdminHome(env, userId);
+    return true;
+  }
+
+  if (session.awaitingInput === 'broadcast_all') {
+    await global.setAdminSession(userId, { ...session, awaitingInput: undefined });
+    const targets = (await global.listChats()).filter((c) => !c.disabled);
+    let ok = 0;
+    for (const c of targets) {
+      const sent = await sendMsg(
+        env.BOT_TOKEN,
+        c.chatId,
+        `📣 <b>Объявление админ-состава</b>\n<blockquote>${esc(text)}</blockquote>`
+      );
+      if (sent) ok += 1;
+    }
+    await sendMsg(env.BOT_TOKEN, userId, `📣 Объявление доставлено в ${ok} из ${targets.length} чатов.`);
     await renderAdminHome(env, userId);
     return true;
   }
@@ -396,6 +521,125 @@ export async function handleAdminCallback(
   const parts = data.split(':');
   const cmd = parts[1];
 
+  // Разграничение прав по статусу админа (owner > admin > mod)
+  const OWNER_ONLY = ['access', 'grant_ask', 'revoke_ask', 'astat', 'dischat'];
+  const ADMIN_MIN = [
+    'broadcast_all',
+    'msgchat',
+    'apchat',
+    'toggle_wl',
+    'fm_menu',
+    'set_fm',
+    'toggle_mode',
+    'toggle_vote',
+    'timers',
+    't',
+    'g_skip',
+    'g_stop',
+    'rstat',
+    'rholder',
+    'nd',
+    'norm_ask',
+    'norm_off',
+  ];
+  if (OWNER_ONLY.includes(cmd) && !(await hasRole(global, userId, 'owner'))) {
+    await answerCb(env.BOT_TOKEN, cbId, '⛔ Это действие только для 👑 Владельца.', true);
+    return;
+  }
+  if (ADMIN_MIN.includes(cmd) && !(await hasRole(global, userId, 'admin'))) {
+    await answerCb(env.BOT_TOKEN, cbId, '⛔ Нужен статус минимум 🛡 Админ.', true);
+    return;
+  }
+
+  if (cmd === 'guide') {
+    await answerCb(env.BOT_TOKEN, cbId);
+    await editMsg(env.BOT_TOKEN, userId, msgId!, GUIDE_TEXT, [
+      [{ text: '⬅️ В терминал', callback_data: 'adm:home' }],
+    ]);
+    return;
+  }
+
+  if (cmd === 'gemini_ask') {
+    await global.setAdminSession(userId, { ...session, awaitingInput: 'gemini' });
+    await answerCb(env.BOT_TOKEN, cbId);
+    await editMsg(
+      env.BOT_TOKEN,
+      userId,
+      msgId!,
+      '🤖 <b>Спросить Gemini</b>\nGemini знает всю админ-панель бота: статусы, чаты, рассылки, чистку, норму, варны. Отправьте вопрос следующим сообщением (или /cancel):',
+      [[{ text: '❌ Отмена', callback_data: 'adm:home' }]]
+    );
+    return;
+  }
+
+  if (cmd === 'broadcast_all') {
+    await global.setAdminSession(userId, { ...session, awaitingInput: 'broadcast_all' });
+    await answerCb(env.BOT_TOKEN, cbId);
+    await editMsg(
+      env.BOT_TOKEN,
+      userId,
+      msgId!,
+      '📣 <b>Во все чаты</b>\nОтправьте текст следующим сообщением — объявление придёт во все привязанные чаты (или /cancel):',
+      [[{ text: '❌ Отмена', callback_data: 'adm:home' }]]
+    );
+    return;
+  }
+
+  if (cmd === 'astat') {
+    const targetId = Number(parts[2]);
+    const role = parts[3] as AdminRole;
+    if (!ROLE_META[role] || !Number.isFinite(targetId)) {
+      await answerCb(env.BOT_TOKEN, cbId);
+      return;
+    }
+    if (targetId === userId && role !== 'owner') {
+      await answerCb(env.BOT_TOKEN, cbId, '⛔ Нельзя понизить собственный статус.', true);
+      return;
+    }
+    const owners = (await global.listAdmins()).filter((a) => a.role === 'owner');
+    if (role !== 'owner' && owners.length === 1 && owners[0].id === targetId) {
+      await answerCb(env.BOT_TOKEN, cbId, '⛔ Это последний 👑 Владелец — понижение невозможно.', true);
+      return;
+    }
+    await global.setAdminRole(targetId, role);
+    await answerCb(env.BOT_TOKEN, cbId, `Статус изменён: ${roleLabel(role)}`);
+    await handleAdminCallback(env, cbId, userId, msgId, 'adm:access');
+    return;
+  }
+
+  if (cmd === 'dischat') {
+    const cid = Number(parts[2]);
+    const chat = await global.getChat(cid);
+    if (!chat) {
+      await answerCb(env.BOT_TOKEN, cbId, 'Чат не найден.', true);
+      return;
+    }
+    const now = !chat.disabled;
+    await global.setChatDisabled(cid, now);
+    await answerCb(
+      env.BOT_TOKEN,
+      cbId,
+      now ? '🚫 Чат отключён навсегда — бот молчит в нём' : '✅ Чат снова включён',
+      true
+    );
+    await handleAdminCallback(env, cbId, userId, msgId, 'adm:chats');
+    return;
+  }
+
+  if (cmd === 'msgchat') {
+    const cid = Number(parts[2]);
+    await global.setAdminSession(userId, { ...session, selectedChatId: cid, awaitingInput: 'chatmsg' });
+    await answerCb(env.BOT_TOKEN, cbId);
+    await editMsg(
+      env.BOT_TOKEN,
+      userId,
+      msgId!,
+      '✉️ Напишите сообщение следующим сообщением — оно придёт в чат от имени админ-состава (или /cancel):',
+      [[{ text: '❌ Отмена', callback_data: 'adm:chats' }]]
+    );
+    return;
+  }
+
   if (cmd === 'home') {
     await answerCb(env.BOT_TOKEN, cbId);
     await renderAdminHome(env, userId, msgId);
@@ -493,23 +737,45 @@ export async function handleAdminCallback(
 
   if (cmd === 'access') {
     const admins = await global.listAdmins();
+    const isOwner = await hasRole(global, userId, 'owner');
     const body =
       admins.length > 0
-        ? admins.map((a) => `• <code>${a.id}</code>${a.name ? ` — ${esc(a.name)}` : ''}`).join('\n')
+        ? admins
+            .map(
+              (a) =>
+                `• ${roleLabel(a.role)} — <code>${a.id}</code>${a.name ? ` — ${esc(a.name)}` : ''}`
+            )
+            .join('\n')
         : '<i>Пока никого. Выдайте доступ по Telegram ID.</i>';
+    const btns: InlineButton[][] = [];
+    if (isOwner) {
+      // Кнопки смены статуса под каждым админом (только владелец видит их)
+      for (const a of admins) {
+        btns.push([
+          {
+            text: `${ROLE_META[a.role].emoji} ${a.name || a.id}`,
+            callback_data: 'adm:access',
+          },
+          { text: '👑', callback_data: `adm:astat:${a.id}:owner` },
+          { text: '🛡', callback_data: `adm:astat:${a.id}:admin` },
+          { text: '🧹', callback_data: `adm:astat:${a.id}:mod` },
+        ]);
+      }
+    }
+    btns.push([
+      { text: '➕ Выдать доступ', callback_data: 'adm:grant_ask' },
+      { text: '➖ Забрать доступ', callback_data: 'adm:revoke_ask' },
+    ]);
+    btns.push([{ text: '⬅️ Назад', callback_data: 'adm:home' }]);
     await answerCb(env.BOT_TOKEN, cbId);
     await editMsg(
       env.BOT_TOKEN,
       userId,
       msgId!,
-      `👥 <b>Доступ к терминалу ASUNARO</b>\n\n${body}\n\n<i>Пароля больше нет: доступ выдаётся администратором вручную.</i>`,
-      [
-        [
-          { text: '➕ Выдать доступ', callback_data: 'adm:grant_ask' },
-          { text: '➖ Забрать доступ', callback_data: 'adm:revoke_ask' },
-        ],
-        [{ text: '⬅️ Назад', callback_data: 'adm:home' }],
-      ]
+      `👥 <b>Доступ к терминалу ASUNARO</b>\n\n${body}\n\n` +
+        `<i>👑 Владелец — всё · 🛡 Админ — всё, кроме доступа · 🧹 Модератор — бан-лист, объявления, варны, Gemini</i>` +
+        (isOwner ? '\n\n<i>Нажмите 👑/🛡/🧹 под админом, чтобы сменить его статус.</i>' : ''),
+      btns
     );
     return;
   }
@@ -542,23 +808,36 @@ export async function handleAdminCallback(
 
   if (cmd === 'chats') {
     const chats = await global.listChats();
-    const btns: InlineButton[][] = chats.slice(0, 10).map((c) => [
-      {
-        text: `${c.chatId === session.selectedChatId ? '👉 ' : ''}${c.approved ? '✅' : '⛔'} ${c.title}`,
-        callback_data: `adm:selchat:${c.chatId}`,
-      },
-      {
-        text: c.approved ? 'Убрать допуск' : 'Одобрить',
-        callback_data: `adm:apchat:${c.chatId}`,
-      },
-    ]);
+    const btns: InlineButton[][] = [];
+    for (const c of chats.slice(0, 12)) {
+      btns.push([
+        {
+          text: `${c.chatId === session.selectedChatId ? '👉 ' : ''}${c.disabled ? '🚫' : c.approved ? '✅' : '⛔'} ${c.title.slice(0, 24)}`,
+          callback_data: `adm:selchat:${c.chatId}`,
+        },
+        {
+          text: c.approved ? 'Убрать допуск' : 'Одобрить',
+          callback_data: `adm:apchat:${c.chatId}`,
+        },
+      ]);
+      btns.push([
+        {
+          text: c.disabled ? '✅ Включить чат' : '⛔ Отключить навсегда',
+          callback_data: `adm:dischat:${c.chatId}`,
+        },
+        { text: '✉️ Написать в чат', callback_data: `adm:msgchat:${c.chatId}` },
+      ]);
+    }
+    if (chats.length === 0) {
+      btns.push([{ text: '(пока нет чатов)', callback_data: 'adm:noop' }]);
+    }
     btns.push([{ text: '⬅️ Назад', callback_data: 'adm:home' }]);
     await answerCb(env.BOT_TOKEN, cbId);
     await editMsg(
       env.BOT_TOKEN,
       userId,
       msgId!,
-      '💬 <b>Привязанные чаты (флуды)</b>\nВыберите чат для управления:',
+      '💬 <b>Привязанные чаты (флуды)</b>\nВыберите чат, одобрите допуск, отключите навсегда или напишите сообщение от админ-состава:',
       btns
     );
     return;
