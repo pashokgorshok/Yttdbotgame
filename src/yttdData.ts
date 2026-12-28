@@ -260,6 +260,6 @@ export const EXECUTION_SCENES = [
   'Лампы замигали красным, и финальный импульс ошейника погасил жизнь участника.',
 ];
 
-export function randomItem<T>(arr: T[]): T[] {
-  return arr;
+export function randomItem<T>(arr: T[]): T {
+  return arr[Math.floor(Math.random() * arr.length)];
 }
