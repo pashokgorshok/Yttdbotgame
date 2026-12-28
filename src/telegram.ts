@@ -140,6 +140,21 @@ export async function deleteMsg(
   });
 }
 
+/** Пересылка любого типа сообщения (текст, фото, стикер, гифка, голос) */
+export async function forwardMsg(
+  token: string,
+  fromChatId: number,
+  messageId: number,
+  toChatId: number | string
+): Promise<boolean> {
+  const res = await tgCall(token, 'forwardMessage', {
+    chat_id: toChatId,
+    from_chat_id: fromChatId,
+    message_id: messageId,
+  });
+  return res.ok;
+}
+
 export async function isTgChatAdmin(
   token: string,
   chatId: number,
