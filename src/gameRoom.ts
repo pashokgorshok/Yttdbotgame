@@ -459,12 +459,21 @@ export class GameRoomDO extends DurableObject<Env> {
       { text: (current === 'meme' ? '• ' : '') + '🎭 Мемы', callback_data: `charsec:${chatId || 0}:meme:0` },
     ]);
 
-    // Персонажи
+    // Персонажи (⛔ — занят: статус «Записи ролей» 💍/🌚/🪡 или выбор другого игрока; ✅ — свой выбор)
+    const owners = await global.getCharOwners();
+    const takenBy = new Map<string, number>();
+    for (const o of owners) takenBy.set(o.charId, o.userId);
+    const claims = await global.getClaims();
+    for (const [id, rec] of Object.entries(claims)) {
+      if (rec.status !== 'free' && !takenBy.has(id)) takenBy.set(id, -1);
+    }
     for (let i = 0; i < slice.length; i += 2) {
       const row: InlineButton[] = [];
       for (const ch of slice.slice(i, i + 2)) {
+        const holderId = takenBy.get(ch.id);
+        const mark = holderId === userId ? '✅ ' : holderId ? '⛔ ' : '';
         row.push({
-          text: `${ch.emoji} ${ch.name}`,
+          text: `${mark}${ch.emoji} ${ch.name}`,
           callback_data: `setchar:${chatId || 0}:${ch.id}`,
         });
       }
@@ -487,7 +496,8 @@ export class GameRoomDO extends DurableObject<Env> {
     const text =
       `🎭 <b>Выбор персонажа</b>\n` +
       `${SECTIONS[current].emoji} <b>${SECTIONS[current].title}</b> · стр. ${safePage + 1}/${totalPages}\n\n` +
-      `Нажми на персонажа — выбор запомнится для будущих игр:`;
+      `Нажми на персонажа — выбор запомнится для будущих игр.\n` +
+      `⛔ — занят (статус в «Записи ролей» или выбор другого игрока), ✅ — твой текущий выбор:`;
 
     // Редактируем прежнюю карточку, если она есть (Telegram не даёт править очень
     // старые сообщения — тогда отправляем новую и запоминаем её id)
@@ -502,7 +512,7 @@ export class GameRoomDO extends DurableObject<Env> {
       if (sent) await global.setCharPickMsgId(userId, sent.message_id);
     }
   }
-
+  
   async setPlayerCharInLobby(userId: number, charId: string): Promise<string> {
     const state = await this.getState();
     const ch = getChar(charId);
