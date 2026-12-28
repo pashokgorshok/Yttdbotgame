@@ -7,6 +7,7 @@ import {
   FLOOR_MASTERS,
   NIGHT_DEATH_SCENES,
   ROLES,
+  SECTIONS,
   getChar,
   randomItem,
 } from './yttdData';
@@ -425,22 +426,19 @@ export class GameRoomDO extends DurableObject<Env> {
     }
   }
 
+  /**
+   * Карточка выбора персонажа в ЛС.
+   * Если известно id последней карточки — редактируем её же,
+   * а не шлём новую: в ЛС не копится столбик сообщений.
+   */
   async sendCharPickerPm(
-  userId: number,
-  chatId?: number,
-  section: string = 'canon',
-  page = 0,
-  messageId?: number   // ← добавить
-): Promise<void> {
-  // ... весь существующий код построения text + buttons без изменений ...
-
-  if (messageId) {
-    await editMsg(this.env.BOT_TOKEN, userId, messageId, text, buttons);
-  } else {
-    await sendMsg(this.env.BOT_TOKEN, userId, text, buttons);
-  }
-  }
-
+    userId: number,
+    chatId?: number,
+    section: string = 'canon',
+    page = 0,
+    messageId?: number
+  ): Promise<void> {
+    const global = this.getGlobal();
     const current = SECTIONS[section] ? section : 'canon';
     const list = CHARACTERS.filter((c) => c.section === current);
 
@@ -489,11 +487,22 @@ export class GameRoomDO extends DurableObject<Env> {
     const text =
       `🎭 <b>Выбор персонажа</b>\n` +
       `${SECTIONS[current].emoji} <b>${SECTIONS[current].title}</b> · стр. ${safePage + 1}/${totalPages}\n\n` +
-      `Нажми на персонажа:`;
+      `Нажми на персонажа — выбор запомнится для будущих игр:`;
 
-    await sendMsg(this.env.BOT_TOKEN, userId, text, buttons);
+    // Редактируем прежнюю карточку, если она есть (Telegram не даёт править очень
+    // старые сообщения — тогда отправляем новую и запоминаем её id)
+    let edited = false;
+    const targetMsgId = messageId || (await global.getCharPickMsgId(userId));
+    if (targetMsgId) {
+      edited = await editMsg(this.env.BOT_TOKEN, userId, targetMsgId, text, buttons);
+      if (edited) await global.setCharPickMsgId(userId, targetMsgId);
+    }
+    if (!edited) {
+      const sent = await sendMsg(this.env.BOT_TOKEN, userId, text, buttons);
+      if (sent) await global.setCharPickMsgId(userId, sent.message_id);
+    }
   }
-  
+
   async setPlayerCharInLobby(userId: number, charId: string): Promise<string> {
     const state = await this.getState();
     const ch = getChar(charId);
