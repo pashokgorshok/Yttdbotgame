@@ -1,6 +1,6 @@
 import { Env } from './types';
-import { ROLES } from './yttdData';
-import { askGemini } from './gemini';
+import { ROLES, getChar } from './yttdData';
+import { askGemini, askGeminiAdmin } from './gemini';
 import {
   TgUpdate,
   TgMessage,
@@ -8,6 +8,7 @@ import {
   answerCb,
   editMsg,
   esc,
+  forwardMsg,
   isTgChatAdmin,
   sendMsg,
   tgCall,
@@ -44,6 +45,8 @@ function rulesText(withAutoDeleteNote = false, weeklyNorm = 0): string {
     `/top — топ выживших флуда\n` +
     `/rules — правила (удаляются через минуту)\n` +
     `/ai — вопрос ИИ-помощнику\n` +
+    `/report (в ответ) — жалоба админам\n` +
+    `/info (в ответ) — карточка участника\n` +
     `/id — свой ID и ID чата\n` +
     `/bind — привязать чат к админке` +
     norm +
@@ -84,6 +87,73 @@ async function handleMembership(
     );
     if (sent) await global.scheduleAutoDelete(chatId, sent.message_id, 60);
   }
+}
+
+/**
+ * Репорт: /report в ответ на сообщение.
+ * Формат в ЛС админов: «Кинул репорт», «Репорт на», затем само сообщение
+ * (текст, фото, стикер, гифка, звук — пересылаются как есть).
+ */
+async function handleReport(
+  env: Env,
+  global: DurableObjectStub<import('./globalStore').GlobalStoreDO>,
+  chatId: number,
+  msg: TgMessage
+): Promise<void> {
+  const target = msg.reply_to_message;
+  if (!target) {
+    const hint = await sendMsg(
+      env.BOT_TOKEN,
+      chatId,
+      '⚠️ Отправьте <code>/report</code> <b>в ответ</b> на сообщение, на которое жалуетесь.'
+    );
+    if (hint) await global.scheduleAutoDelete(chatId, hint.message_id, 30);
+    if (msg.message_id) await global.scheduleAutoDelete(chatId, msg.message_id, 30);
+    return;
+  }
+
+  const admins = await global.listAdmins();
+  if (admins.length === 0) {
+    const hint = await sendMsg(env.BOT_TOKEN, chatId, '⚠️ В боте ещё нет админ-состава — некому переслать репорт.');
+    if (hint) await global.scheduleAutoDelete(chatId, hint.message_id, 30);
+    return;
+  }
+
+  const reporter = msg.from;
+  if (!reporter) return;
+  const offender = target.from;
+  const header =
+    `🚨 <b>НОВЫЙ РЕПОРТ</b>\n` +
+    `Кинул репорт: ${userLink(reporter.id, reporter.first_name)}\n` +
+    `Репорт на: ${offender ? userLink(offender.id, offender.first_name) : '<i>неизвестно</i>'}\n` +
+    `💬 Чат: ${esc(msg.chat.title || String(chatId))}`;
+
+  let delivered = 0;
+  for (const a of admins) {
+    const sent = await sendMsg(env.BOT_TOKEN, a.id, header);
+    if (sent) delivered += 1;
+    if (target.message_id) {
+      // Пересылка сохраняет любой тип содержимого (фото, стикер, гифка, звук)
+      const ok = await forwardMsg(env.BOT_TOKEN, chatId, target.message_id, a.id);
+      if (!ok && target.text) {
+        await sendMsg(
+          env.BOT_TOKEN,
+          a.id,
+          `<i>Содержимое сообщения (пересылка не удалась):</i>\n<blockquote>${esc(target.text)}</blockquote>`
+        );
+      }
+    }
+  }
+
+  const confirm = await sendMsg(
+    env.BOT_TOKEN,
+    chatId,
+    delivered > 0
+      ? `✅ Репорт отправлен админ-составу (${delivered}).`
+      : '⚠️ Не удалось доставить репорт — попробуйте позже.'
+  );
+  if (confirm) await global.scheduleAutoDelete(chatId, confirm.message_id, 30);
+  if (msg.message_id) await global.scheduleAutoDelete(chatId, msg.message_id, 30);
 }
 
 export default {
@@ -163,15 +233,25 @@ async function handleUpdate(env: Env, update: TgUpdate): Promise<void> {
       if (data.startsWith('setchar:')) {
         const [, chatIdStr, charId] = data.split(':');
         await global.setFavoriteChar(user.id, charId);
-        let msgText = `🎭 Любимый персонаж сохранён!`;
+        let msgText = `🎭 <b>Персонаж сохранён</b>`;
         const cid = Number(chatIdStr);
         if (cid !== 0) {
           const room = env.GAME_ROOM.get(env.GAME_ROOM.idFromName(`chat:${cid}`));
           msgText = await room.setPlayerCharInLobby(user.id, charId);
         }
+        const ch = getChar(charId);
         await answerCb(env.BOT_TOKEN, cb.id, 'Персонаж обновлён!');
         if (cb.message?.message_id) {
-          await editMsg(env.BOT_TOKEN, user.id, cb.message.message_id, msgText);
+          // Запоминаем карточку и показываем подтверждение на ней же —
+          // столбик сообщений в ЛС не копится
+          await global.setCharPickMsgId(user.id, cb.message.message_id);
+          await editMsg(
+            env.BOT_TOKEN,
+            user.id,
+            cb.message.message_id,
+            `${msgText}\n${ch.emoji} <b>${esc(ch.name)}</b>`,
+            [[{ text: '↩️ К списку персонажей', callback_data: `charsec:${cid}:canon:0` }]]
+          );
         }
         return;
       }
@@ -188,6 +268,11 @@ async function handleUpdate(env: Env, update: TgUpdate): Promise<void> {
     }
 
     if (chat && (chat.type === 'group' || chat.type === 'supergroup')) {
+      // Отключённые из админ-панели чаты полностью игнорируются
+      if (await global.isChatDisabled(chat.id)) {
+        await answerCb(env.BOT_TOKEN, cb.id);
+        return;
+      }
       const room = env.GAME_ROOM.get(env.GAME_ROOM.idFromName(`chat:${chat.id}`));
       await room.handleGroupCallback(cb.id, user, data);
       return;
@@ -220,6 +305,7 @@ async function handleUpdate(env: Env, update: TgUpdate): Promise<void> {
           `/ai — вопрос ИИ-помощнику\n` +
           `/id — свой ID и ID чата\n` +
           `/top — таблица побед\n` +
+          `/report — жалоба админам (в ответ на сообщение)\n` +
           `/bind — привязать чат к админке\n\n` +
           `<i>Сделайте меня администратором с правом «Удаление сообщений», чтобы я мог чистить чат ночью, удалять правила и приветствия.</i>`
       );
@@ -287,7 +373,8 @@ async function handleUpdate(env: Env, update: TgUpdate): Promise<void> {
       return;
     }
 
-    // ИИ-помощник (Gemini) в ЛС — ответ остаётся навсегда
+    // ИИ-помощник (Gemini) в ЛС — ответ остаётся навсегда.
+    // Админ-состав получает Gemini с полной инструкцией по админ-панели
     if (text.startsWith('/ai') || text.startsWith('/ask')) {
       const question = text.split(/\s+/).slice(1).join(' ').trim();
       if (!question) {
@@ -298,7 +385,9 @@ async function handleUpdate(env: Env, update: TgUpdate): Promise<void> {
         );
         return;
       }
-      const answer = await askGemini(env, question);
+      const answer = (await global.isAdmin(user.id))
+        ? await askGeminiAdmin(env, question)
+        : await askGemini(env, question);
       // gemini.ts возвращает готовое HTML-сообщение (включая текст ошибок)
       await sendMsg(env.BOT_TOKEN, user.id, answer);
       return;
@@ -312,6 +401,9 @@ async function handleUpdate(env: Env, update: TgUpdate): Promise<void> {
     const chatId = msg.chat.id;
     const room = env.GAME_ROOM.get(env.GAME_ROOM.idFromName(`chat:${chatId}`));
     const chatTitle = msg.chat.title || 'Флуд по YTTD';
+
+    // Чат, навсегда отключённый из админ-панели: бот полностью игнорирует его
+    if (await global.isChatDisabled(chatId)) return;
 
     // Вход/выход участников: бот видит их и пишет короткие сообщения,
     // которые через минуту удаляются сами
@@ -410,6 +502,91 @@ async function handleUpdate(env: Env, update: TgUpdate): Promise<void> {
       // Ответ Gemini удаляется сам через 2 минуты, чтобы не засорять чат
       const sent = await sendMsg(env.BOT_TOKEN, chatId, answer);
       if (sent) await global.scheduleAutoDelete(chatId, sent.message_id, 120);
+      return;
+    }
+
+    if (cmd === '/report' || cmd === '/жалоба') {
+      await handleReport(env, global, chatId, msg);
+      return;
+    }
+
+    // Варны: /warn, /warns, /resetwarns — в ответ на сообщение участника
+    if (cmd === '/warn' || cmd === '/warns' || cmd === '/resetwarns') {
+      const target = msg.reply_to_message?.from;
+      const ok =
+        (await global.isAdmin(msg.from.id)) ||
+        (await isTgChatAdmin(env.BOT_TOKEN, chatId, msg.from.id));
+      let out: string;
+      if (!ok) {
+        out = '⛔ Управлять предупреждениями может только админ-состав.';
+      } else if (!target || target.is_bot) {
+        out = '⚠️ Отправьте команду <b>в ответ</b> на сообщение участника.';
+      } else if (cmd === '/warn') {
+        const reason = text.split(/\s+/).slice(1).join(' ').trim();
+        const rec = await global.addWarn(chatId, target.id, reason || undefined);
+        out =
+          `⚠️ ${userLink(target.id, target.first_name)} получил предупреждение (<b>${rec.count}/3</b>).` +
+          (reason ? `\nПричина: <i>${esc(reason)}</i>` : '') +
+          (rec.count >= 3 ? '\n🚨 <b>3 предупреждения — стоит рассмотреть бан!</b>' : '');
+      } else if (cmd === '/warns') {
+        const rec = await global.getWarns(chatId, target.id);
+        out =
+          rec.count > 0
+            ? `📋 Предупреждения ${userLink(target.id, target.first_name)}: <b>${rec.count}/3</b>` +
+              (rec.reasons.length
+                ? `\n${rec.reasons.map((r, i) => `${i + 1}. ${esc(r)}`).join('\n')}`
+                : '')
+            : `✅ У ${userLink(target.id, target.first_name)} предупреждений нет.`;
+      } else {
+        const removed = await global.resetWarns(chatId, target.id);
+        out = removed
+          ? `🧹 Предупреждения ${userLink(target.id, target.first_name)} обнулены.`
+          : '⚠️ Предупреждений не было.';
+      }
+      const sent = await sendMsg(env.BOT_TOKEN, chatId, out);
+      if (sent) await global.scheduleAutoDelete(chatId, sent.message_id, 120);
+      if (msg.message_id) await global.scheduleAutoDelete(chatId, msg.message_id, 30);
+      return;
+    }
+
+    if (cmd === '/info') {
+      const target = msg.reply_to_message?.from || msg.from;
+      const ch = getChar(await global.getFavoriteChar(target.id));
+      const warns = await global.getWarns(chatId, target.id);
+      const { counts } = await global.getWeekActivity(chatId, getWeek().key);
+      const weekMsgs = counts[String(target.id)] || 0;
+      const stat = await global.getUserStat(chatId, target.id);
+      const norm = (await global.getChatSettings(chatId)).weeklyNorm || 0;
+      const body =
+        `👤 <b>Карточка участника</b>\n` +
+        `Имя: ${userLink(target.id, [target.first_name, target.last_name].filter(Boolean).join(' '))}\n` +
+        `🆔 ID: <code>${target.id}</code>${target.username ? ` (@${esc(target.username)})` : ''}\n` +
+        `🎭 Персонаж: ${ch.emoji} <b>${esc(ch.name)}</b>\n` +
+        `💬 Сообщений за неделю: <b>${weekMsgs}</b>${norm ? ` (норма ${norm})` : ''}\n` +
+        (stat ? `🏆 Побед: ${stat.wins} / Игр: ${stat.games}\n` : '') +
+        `⚠️ Предупреждения: <b>${warns.count}/3</b>`;
+      await sendMsg(env.BOT_TOKEN, chatId, body);
+      if (msg.message_id) await global.scheduleAutoDelete(chatId, msg.message_id, 15);
+      return;
+    }
+
+    // /purge N — мгновенно удалить последние N сообщений (макс. 50)
+    if (cmd === '/purge') {
+      const ok =
+        (await global.isAdmin(msg.from.id)) ||
+        (await isTgChatAdmin(env.BOT_TOKEN, chatId, msg.from.id));
+      if (!ok) {
+        const sent = await sendMsg(env.BOT_TOKEN, chatId, '⛔ Чистить чат может только админ-состав.');
+        if (sent) await global.scheduleAutoDelete(chatId, sent.message_id, 15);
+        if (msg.message_id) await global.scheduleAutoDelete(chatId, msg.message_id, 15);
+        return;
+      }
+      const n = Math.max(1, Math.min(50, Number(text.split(/\s+/)[1]) || 10));
+      for (let i = 0; i < n; i++) {
+        await deleteMsg(env.BOT_TOKEN, chatId, msg.message_id - i);
+      }
+      const sent = await sendMsg(env.BOT_TOKEN, chatId, `🧹 Удалено сообщений: <b>${n}</b>`);
+      if (sent) await global.scheduleAutoDelete(chatId, sent.message_id, 15);
       return;
     }
 
