@@ -1,6 +1,6 @@
 // Разделы админки «Чистка» и «Норма»
-import { Env, MemberRecord, RoleBooking, RoleId } from './types';
-import { ROLES } from './yttdData';
+import { Env, MemberRecord } from './types';
+import { getChar } from './yttdData';
 import { InlineButton, editMsg, esc, sendMsg } from './telegram';
 
 /** Неделя считается с понедельника по воскресенье по Москве (UTC+3) */
@@ -16,18 +16,6 @@ export function getWeek(weeksAgo = 0, now = Date.now()): { key: string; label: s
   const fmt = (x: Date) =>
     `${String(x.getUTCDate()).padStart(2, '0')}.${String(x.getUTCMonth() + 1).padStart(2, '0')}`;
   return { key: monday.toISOString().slice(0, 10), label: `${fmt(monday)} – ${fmt(sunday)}` };
-}
-
-/** Ищем участника, записанного на роль: по ID, @username или имени */
-function findMember(booking: RoleBooking, members: MemberRecord[]): MemberRecord | undefined {
-  if (booking.holderId) return members.find((m) => m.id === booking.holderId);
-  const h = (booking.holder || '').trim().toLowerCase();
-  if (!h) return undefined;
-  if (h.startsWith('@')) return members.find((m) => m.username?.toLowerCase() === h.slice(1));
-  if (/^\d+$/.test(h)) return members.find((m) => m.id === Number(h));
-  const byName = members.filter((m) => m.name.toLowerCase() === h);
-  if (byName.length === 1) return byName[0];
-  return members.find((m) => m.username?.toLowerCase() === h);
 }
 
 export async function renderCleanup(
@@ -53,7 +41,9 @@ export async function renderCleanup(
   const norm = (await global.getChatSettings(chatId)).weeklyNorm || 0;
   const week = getWeek(weeksAgo);
   const { members, counts } = await global.getWeekActivity(chatId, week.key);
-  const bookings = await global.getRoleBookings();
+
+  // Роли-персонажи, выбранные участниками через бота (запоминаются между играми)
+  const favChars = await global.getFavoriteChars();
 
   let total = 0;
   let passed = 0;
@@ -64,30 +54,32 @@ export async function renderCleanup(
     return `${count >= norm ? '✅' : '❌'} ${count}/${norm}`;
   };
 
-  const withRole = new Set<number>();
-  const roleLines = (Object.keys(ROLES) as RoleId[]).map((id) => {
-    const role = ROLES[id];
-    const b = bookings[id];
-    const title = `${role.emoji} <b>${esc(role.name)}</b>`;
-    if (b.status === 'free') return `${title} — свободна`;
+  const line = (m: MemberRecord, withChar: boolean): string => {
+    const count = counts[String(m.id)] || 0;
+    const who = m.username ? `@${esc(m.username)}` : esc(m.name.slice(0, 32));
+    if (withChar) {
+      const ch = getChar(favChars[String(m.id)]);
+      return `${ch.emoji} <b>${esc(ch.name)}</b> — ${who}: ${mark(count)}`;
+    }
+    return `• ${who}: ${mark(count)}`;
+  };
 
-    const member = findMember(b, members);
-    if (member) withRole.add(member.id);
-    const who = esc(b.holder || member?.name || 'не указано, кто');
-    if (b.status === 'reserved') return `${title} — 🌚 бронь: <i>${who}</i>`;
-
-    if (!b.holder && !member) return `${title} — занята, но не указано кем`;
-    const note = member ? '' : ' (в чате не найден)';
-    return `${title} — <i>${who}</i>${note}: ${mark(member ? counts[String(member.id)] || 0 : 0)}`;
-  });
-
-  const others = members
-    .filter((m) => !withRole.has(m.id))
+  // С персонажем — сверху (сортировка по активности), без — ниже
+  const withChar = members
+    .filter((m) => favChars[String(m.id)])
     .map((m) => ({ m, count: counts[String(m.id)] || 0 }))
     .sort((a, b) => a.count - b.count);
-  const otherLines = others.map(
-    ({ m, count }) => `• ${esc(m.name.slice(0, 32))}: ${mark(count)}`
-  );
+  const withoutChar = members
+    .filter((m) => !favChars[String(m.id)])
+    .map((m) => ({ m, count: counts[String(m.id)] || 0 }))
+    .sort((a, b) => a.count - b.count);
+
+  const charLines = withChar.map(({ m }) => line(m, true));
+  const otherLines = withoutChar.map(({ m }) => line(m, false));
+  const shownChars = charLines.slice(0, 40);
+  if (charLines.length > shownChars.length) {
+    shownChars.push(`<i>…и ещё ${charLines.length - shownChars.length}</i>`);
+  }
   const shown = otherLines.slice(0, 40);
   if (otherLines.length > shown.length) {
     shown.push(`<i>…и ещё ${otherLines.length - shown.length}</i>`);
@@ -97,15 +89,15 @@ export async function renderCleanup(
   if (norm) {
     if (total === 0) summary = 'Проверять пока некого.';
     else if (passed === total) summary = `✅ <b>Норму набрали все (${total})</b>`;
-    else summary = `❌ <b>Набрали ${passed} из ${total}</b>`;
+    else summary = `❌ <b>Норму набрали ${passed} из ${total}</b>`;
   }
 
   const text =
     `╔══ 🧹 <b>ЧИСТКА</b> ══╗\n` +
     `📅 Неделя: <b>${week.label}</b> (пн–вс, МСК)${weeksAgo === 0 ? ' · ещё идёт' : ''}\n` +
-    `📌 Норма: <b>${norm || '—'}</b>\n${summary}\n\n` +
-    `<b>Роли:</b>\n${roleLines.join('\n')}\n\n` +
-    `<b>Участники без роли:</b>\n${shown.join('\n') || '<i>нет</i>'}`;
+    `📌 Норма: <b>${norm ? `${norm} сообщений` : '—'}</b>\n${summary}\n\n` +
+    `<b>🎭 Роли-персонажи (выбор в боте):</b>\n${shownChars.join('\n') || '<i>никто ещё не выбрал персонажа (/char в ЛС бота)</i>'}\n\n` +
+    `<b>Без персонажа:</b>\n${shown.join('\n') || '<i>нет</i>'}`;
 
   await show(text, [
     [
