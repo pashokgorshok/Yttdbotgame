@@ -7,16 +7,17 @@ import {
   ChatActivity,
   ChatRecord,
   ChatSettings,
+  CharacterInfo,
   Env,
   MemberRecord,
   PlayerStat,
   PmUserRecord,
   RoleBooking,
-  RoleId,
+  RoleBookingStatus,
   WarnRecord,
 } from './types';
 import { deleteMsg, tgCall, TgUser } from './telegram';
-import { DEFAULT_SETTINGS, ROLES } from './yttdData';
+import { CHARACTERS, DEFAULT_CLAIMS, DEFAULT_SETTINGS } from './yttdData';
 
 export class GlobalStoreDO extends DurableObject<Env> {
   constructor(ctx: DurableObjectState, env: Env) {
@@ -77,6 +78,39 @@ export class GlobalStoreDO extends DurableObject<Env> {
       if (rec.favoriteCharId) out[id] = rec.favoriteCharId;
     }
     return out;
+  }
+
+  /** Кто какие персонажи занял: список записей (для «Записи ролей» в панели) */
+  async getCharOwners(): Promise<
+    { userId: number; name: string; username?: string; charId: string }[]
+  > {
+    const map = await this.getMap<PmUserRecord>('pmUsers');
+    const out: { userId: number; name: string; username?: string; charId: string }[] = [];
+    for (const rec of Object.values(map)) {
+      if (rec.favoriteCharId) {
+        out.push({
+          userId: rec.id,
+          name: rec.firstName || `id${rec.id}`,
+          username: rec.username,
+          charId: rec.favoriteCharId,
+        });
+      }
+    }
+    return out;
+  }
+
+  /** Кто занял персонажа (кроме самого userId, чтобы свой выбор не блокировался) */
+  async getCharOwner(
+    charId: string,
+    excludeUserId?: number
+  ): Promise<{ userId: number; name: string; username?: string } | undefined> {
+    const map = await this.getMap<PmUserRecord>('pmUsers');
+    for (const rec of Object.values(map)) {
+      if (rec.favoriteCharId === charId && rec.id !== excludeUserId) {
+        return { userId: rec.id, name: rec.firstName || `id${rec.id}`, username: rec.username };
+      }
+    }
+    return undefined;
   }
 
   /** id последней карточки выбора персонажа — её редактируем, чтобы не копился столбик */
@@ -183,6 +217,8 @@ export class GlobalStoreDO extends DurableObject<Env> {
   async revokeAdmin(userId: number): Promise<boolean> {
     const admins = await this.getAdminList();
     if (!admins.includes(userId)) return false;
+    // Влд не может снять влд: статус владельца защищён от снятия через бота
+    if ((await this.getAdminRole(userId)) === 'owner') return false;
     const revoked = (await this.ctx.storage.get<number[]>('revokedAdmins')) || [];
     await this.ctx.storage.put('revokedAdmins', [...revoked, userId]);
     await this.ctx.storage.put(
@@ -212,30 +248,82 @@ export class GlobalStoreDO extends DurableObject<Env> {
     await this.ctx.storage.put('adminSessions', sessions);
   }
 
-  // --- Запись ролей (админ-функция) ---
-  async getRoleBookings(): Promise<Record<RoleId, RoleBooking>> {
+  // --- Запись ролей: статусы персонажей (админ-функция) ---
+  /** Кастомные персонажи, добавленные админами через панель */
+  async getCustomChars(): Promise<CharacterInfo[]> {
+    return (await this.ctx.storage.get<CharacterInfo[]>('customChars')) || [];
+  }
+
+  async addCustomChar(name: string, emoji = '🎭'): Promise<CharacterInfo> {
+    const list = await this.getCustomChars();
+    const ch: CharacterInfo = {
+      id: `custom_${Date.now().toString(36)}`,
+      name: name.slice(0, 32),
+      emoji,
+      section: 'extra',
+    };
+    list.push(ch);
+    await this.ctx.storage.put('customChars', list);
+    return ch;
+  }
+
+  /** Все записи ролей: статусы персонажей (стартовые — из DEFAULT_CLAIMS) */
+  async getClaims(): Promise<Record<string, RoleBooking>> {
     const saved =
-      (await this.ctx.storage.get<Record<string, RoleBooking>>('roleBookings')) || {};
-    const out = {} as Record<RoleId, RoleBooking>;
-    for (const id of Object.keys(ROLES) as RoleId[]) {
-      out[id] = saved[id] || { status: 'free', updatedAt: 0 };
+      (await this.ctx.storage.get<Record<string, RoleBooking>>('claims')) || {};
+    const out: Record<string, RoleBooking> = {};
+    for (const c of CHARACTERS) {
+      out[c.id] = saved[c.id] || { status: DEFAULT_CLAIMS[c.id] || 'free', updatedAt: 0 };
+    }
+    for (const c of await this.getCustomChars()) {
+      out[c.id] = saved[c.id] || { status: 'free', updatedAt: 0 };
     }
     return out;
   }
 
-  async setRoleBooking(roleId: RoleId, patch: Partial<RoleBooking>): Promise<RoleBooking> {
+  async setClaim(charId: string, patch: Partial<RoleBooking>): Promise<RoleBooking> {
     const saved =
-      (await this.ctx.storage.get<Record<string, RoleBooking>>('roleBookings')) || {};
-    const prev: RoleBooking = saved[roleId] || { status: 'free', updatedAt: 0 };
+      (await this.ctx.storage.get<Record<string, RoleBooking>>('claims')) || {};
+    const prev: RoleBooking = saved[charId] || { status: 'free', updatedAt: 0 };
     const next: RoleBooking = { ...prev, ...patch, updatedAt: Date.now() };
-    // Освободили роль — забываем, кто её занимал
+    // Освободили персонажа — забываем, кто его занимал
     if (patch.status === 'free') {
       delete next.holder;
       delete next.holderId;
     }
-    saved[roleId] = next;
-    await this.ctx.storage.put('roleBookings', saved);
+    saved[charId] = next;
+    await this.ctx.storage.put('claims', saved);
     return next;
+  }
+
+  /**
+   * Кто занял персонажа: учитываем и ручной статус «Записи ролей» (💍/🌚/🪡),
+   * и выбор игроков через /char. Ручной статус приоритетнее.
+   */
+  async getClaimOwner(
+    charId: string,
+    excludeUserId?: number
+  ): Promise<{ userId?: number; name: string; status: RoleBookingStatus } | undefined> {
+    const rec = (await this.getClaims())[charId];
+    if (rec && rec.status !== 'free') {
+      if (rec.holderId && rec.holderId === excludeUserId) return undefined;
+      return {
+        userId: rec.holderId,
+        name: rec.holder || (rec.holderId ? `id${rec.holderId}` : 'админ-состав'),
+        status: rec.status,
+      };
+    }
+    const map = await this.getMap<PmUserRecord>('pmUsers');
+    for (const p of Object.values(map)) {
+      if (p.favoriteCharId === charId && p.id !== excludeUserId) {
+        return {
+          userId: p.id,
+          name: p.username ? `@${p.username}` : p.firstName || `id${p.id}`,
+          status: 'taken',
+        };
+      }
+    }
+    return undefined;
   }
 
   // --- Активность участников (для «Чистки») ---
