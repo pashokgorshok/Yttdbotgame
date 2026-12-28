@@ -51,6 +51,8 @@ export interface ChatRecord {
   chatId: number;
   title: string;
   approved: boolean;
+  /** Чат навсегда отключён из админ-панели: бот его полностью игнорирует */
+  disabled?: boolean;
   settings: ChatSettings;
   gamesPlayed: number;
   lastActive: number;
@@ -58,8 +60,28 @@ export interface ChatRecord {
 
 export interface AdminSession {
   selectedChatId?: number;
-  awaitingInput?: 'broadcast' | 'ban' | 'unban' | 'grant' | 'revoke' | 'roleholder' | 'rules' | 'norm';
+  awaitingInput?:
+    | 'broadcast'
+    | 'broadcast_all'
+    | 'chatmsg'
+    | 'ban'
+    | 'unban'
+    | 'grant'
+    | 'revoke'
+    | 'roleholder'
+    | 'rules'
+    | 'norm'
+    | 'gemini';
   pendingRoleId?: RoleId;
+}
+
+/** Иерархия доступа к админ-панели */
+export type AdminRole = 'owner' | 'admin' | 'mod';
+
+export interface WarnRecord {
+  count: number;
+  reasons: string[];
+  updatedAt: number;
 }
 
 export interface AutoDeleteEntry {
@@ -80,6 +102,8 @@ export interface PmUserRecord {
   username?: string;
   firstName: string;
   favoriteCharId?: string;
+  /** Последняя карточка выбора персонажа в ЛС — её редактируем, чтобы не плодить сообщения */
+  charPickMsgId?: number;
 }
 
 export interface PlayerStat {
