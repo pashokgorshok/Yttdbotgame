@@ -15,6 +15,16 @@ npm run deploy       # деплой на Cloudflare Workers
 зарегистрированы обёртки Durable Objects с очередью сериализации и проверкой ночных целей.
 Базовые классы лежат в `src/gameRoom.ts` и `src/globalStore.ts`.
 
+## CI и деплой
+
+- `npm run check` (typecheck + тесты) гоняется в GitHub Actions на каждый push и PR.
+- Требуется **Node ≥ 22.19** — столько просит wrangler 4.x (зафиксировано в `engines`).
+- Cloudflare Workers Builds для **не-продакшн веток** запускает `wrangler versions upload`,
+  а он по правилам Cloudflare отклоняет конфиг с `[[migrations]]` (ошибка 10211, Durable Objects).
+  Поэтому PR-сборка может быть красной при зелёном коде: мерж в `main` деплоится обычным
+  `wrangler deploy` и применяет миграции нормально. Чтобы убрать шум, в
+  Worker → Settings → Build поставьте Preview command `npx wrangler deploy --dry-run`.
+
 ## Секреты
 
 Все секреты задаются через `wrangler secret put <NAME>` (не в `wrangler.toml`):
