@@ -7,7 +7,7 @@ import {
   RoleBooking,
   RoleBookingStatus,
 } from './types';
-import { CHARACTERS, CLAIM_GROUPS, FLOOR_MASTERS, ROLES } from './yttdData';
+import { CHARACTERS, CLAIM_GROUPS, CLAIM_MARKS, DEFAULT_SETTINGS, FLOOR_MASTERS, ROLES, findChar as findCharById } from './yttdData';
 import {
   InlineButton,
   TgMessage,
@@ -66,21 +66,23 @@ const GUIDE_TEXT =
   `<b>Начало работы:</b>\n` +
   `1. Добавьте бота во флуд и сделайте его админом (право «Удаление сообщений»).\n` +
   `2. Напишите в чате <code>/bind</code> — чат привяжется к панели.\n` +
-  `3. В «💬 Выбрать чат» выберите чат и одобрите допуск.\n` +
+  `3. В «⚙️ Настройки бота» → «💬 Выбрать чат» выберите чат и одобрите допуск.\n` +
   `4. Выдайте доступ составу: «👥 Доступ» → «➕ Выдать доступ» (ID или пересланное сообщение), затем кнопками 👑/🛡/🧹 задайте статус.\n\n` +
   `<b>Частые действия:</b>\n` +
   `• <code>/newgame</code> в чате — набор на игру.\n` +
   `• «📢 Голос Флор-мастера» — объявление в выбранный чат; «📣 Во все чаты» — рассылка всюду.\n` +
   `• «🚫 Бан-лист» — бан по ID или пересланному сообщению нарушителя.\n` +
   `• В чате: ответ <code>/warn</code> — предупреждение (3/3 — сигнал к бану), <code>/warns</code>, <code>/resetwarns</code>, <code>/purge N</code> — удалить N последних сообщений, <code>/info</code> — карточка участника.\n` +
-  `• <code>/report</code> в ответ на сообщение — репорт придёт в ЛС всем админам (с самим сообщением).\n\n` +
+  `• <code>/report</code> в ответ на сообщение — репорт придёт в ЛС всем админам (с самим сообщением). Если в ЛС не ушло — жалоба останется в чате с подсказкой.\n` +
+  `• <code>/diag</code> в ЛС бота — самопроверка: токен, вебхук, доставка в ЛС каждому админу (❌ = он не нажимал /start), роли, Gemini; кнопка «📨 Тест репорта» проверяет доставку в один тап.\n\n` +
   `<b>Персонажи и норма:</b>\n` +
-  `• Игроки выбирают персонажа через /char в ЛС бота — выбор запоминается и виден в «🧹 Чистка» рядом с активностью.\n` +
-  `• «🎭 Запись ролей» — все персонажи со статусами (🩸 Жертвы игр · 🔪 Мастера этажей · ✨ Другое): Свободно, 💍 Занято, 🌚 Забронирован, 🪡 Админ. Занятого нельзя выбрать через /char — бот покажет окно «перс занят». Там же можно добавить своего персонажа.\n` +
+  `• Игроки выбирают персонажа через /char в ЛС бота — выбор запоминается и виден в «🧹 Чистка» рядом с активностью, а сигнал о попытке занять роль уходит владельцу роли и вам.\n` +
+  `• «🎭 Запись ролей» — все персонажи со статусами (🩸 Жертвы игр · 🔪 Мастера этажей · ✨ Другое): Свободно, 💍 Занято, 🌚 Забронирован, 🪡 Админ. Занятого нельзя выбрать через /char — бот покажет окно «перс занят» и напишет в ЛС тому, кто занял, а если владельца нет — админ-составу. Там же можно добавить своего персонажа.\n` +
   `• «📌 Норма» — недельная норма по сообщениям (пн–вс, МСК), показывается внизу /rules.\n\n` +
   `<b>Чаты:</b>\n` +
   `• «⛔ Отключить навсегда» — бот полностью перестаёт реагировать в этом чате.\n` +
   `• «✉️ Написать в чат» — сообщение от имени админ-состава.\n\n` +
+  `<b>Навигация:</b> в любом разделе есть простая кнопка «⬅️ Назад» — она возвращает на предыдущий экран, «🖥 В терминал» — сразу в главное меню.\n\n` +
   `<b>Gemini:</b> «🤖 Спросить Gemini» или <code>/ai</code> в ЛС — ИИ знает всю панель и подскажет, что нажать.`;
 
 export async function renderAdminHome(env: Env, userId: number, editMsgId?: number): Promise<void> {
@@ -120,18 +122,15 @@ export async function renderAdminHome(env: Env, userId: number, editMsgId?: numb
     `${chatInfo}\n\n` +
     `🛡 <b>Только одобренные чаты:</b> ${wl ? 'ВКЛ' : 'ВЫКЛ'}`;
 
+  // Главный экран разбит на разделы: настройки вынесены отдельно, чтобы не загромождать терминал
   const buttons: InlineButton[][] = [
     [
-      { text: '💬 Выбрать чат', callback_data: 'adm:chats' },
-      { text: '🎭 Флор-мастер', callback_data: 'adm:fm_menu' },
-    ],
-    [
-      { text: '🔄 Сменить режим', callback_data: 'adm:toggle_mode' },
-      { text: '🗳 Открыто/Тайно', callback_data: 'adm:toggle_vote' },
-    ],
-    [
-      { text: '⏱ Таймеры и Мин.игроки', callback_data: 'adm:timers' },
+      { text: '⚙️ Настройки бота', callback_data: 'adm:settings' },
       { text: '🎮 Управление игрой', callback_data: 'adm:game_ctrl' },
+    ],
+    [
+      { text: '🎭 Запись ролей', callback_data: 'adm:roles' },
+      { text: '🧹 Чистка', callback_data: 'adm:clean:0' },
     ],
     [
       { text: '📢 Голос Флор-мастера', callback_data: 'adm:broadcast' },
@@ -139,19 +138,11 @@ export async function renderAdminHome(env: Env, userId: number, editMsgId?: numb
     ],
     [
       { text: '🚫 Бан-лист', callback_data: 'adm:bans' },
-      { text: '🎭 Запись ролей', callback_data: 'adm:roles' },
-    ],
-    [
       { text: '👥 Доступ', callback_data: 'adm:access' },
-      { text: '🤖 Спросить Gemini', callback_data: 'adm:gemini_ask' },
-    ],
-    [
-      { text: '🧹 Чистка', callback_data: 'adm:clean:0' },
-      { text: '📌 Норма', callback_data: 'adm:norm' },
     ],
     [
       { text: '📊 Статистика чата', callback_data: 'adm:stats' },
-      { text: `🔐 Вайтлист: ${wl ? 'ВКЛ' : 'ВЫКЛ'}`, callback_data: 'adm:toggle_wl' },
+      { text: '🤖 Спросить Gemini', callback_data: 'adm:gemini_ask' },
     ],
     [{ text: '❓ Гайд по панели', callback_data: 'adm:guide' }],
     [{ text: '🔒 Закрыть терминал', callback_data: 'adm:logout' }],
@@ -164,15 +155,57 @@ export async function renderAdminHome(env: Env, userId: number, editMsgId?: numb
   }
 }
 
+/** Раздел «Настройки бота» — все параметры в одном месте, с простой кнопкой «Назад» */
+async function renderSettings(env: Env, userId: number, editMsgId?: number): Promise<void> {
+  const global = env.GLOBAL_STORE.get(env.GLOBAL_STORE.idFromName('global'));
+  const session = await global.getAdminSession(userId);
+  const chat = session.selectedChatId ? await global.getChat(session.selectedChatId) : null;
+  const wl = await global.getWhitelistOnly();
+  const s = chat ? { ...DEFAULT_SETTINGS, ...chat.settings } : DEFAULT_SETTINGS;
+  const fm = FLOOR_MASTERS[s.floorMaster];
+
+  const text =
+    `╔══ ⚙️ <b>НАСТРОЙКИ БОТА</b> ══╗\n\n` +
+    (chat
+      ? `💬 Чат: <b>${esc(chat.title)}</b> (<code>${chat.chatId}</code>)\n` +
+        `🔐 Допуск: ${chat.approved ? '✅ Одобрен' : '⛔ Не одобрен'}${chat.disabled ? ' · 🚫 Отключён' : ''}\n` +
+        `${fm.emoji} Ведущий: <b>${fm.name}</b>\n` +
+        `🎮 Режим: ${s.mode === 'mafia' ? '🔪 Мафия YTTD' : '🃏 Канон Основная Игра'}\n` +
+        `🗳 Голосование: ${s.openVote ? 'Открытое' : 'Тайное'}\n` +
+        `⏱ Ночь ${s.nightSec}с · День ${s.daySec}с · Голос ${s.voteSec}с · Мин. ${s.minPlayers} чел.\n` +
+        `📌 Норма: ${s.weeklyNorm || 'не задана'}\n` +
+        `🔐 Только одобренные чаты: ${wl ? 'ВКЛ' : 'ВЫКЛ'}`
+      : '<i>Чат не выбран — нажмите «💬 Выбрать чат».</i>');
+
+  const buttons: InlineButton[][] = [
+    [
+      { text: '💬 Выбрать чат', callback_data: 'adm:chats' },
+      { text: '🎭 Флор-мастер', callback_data: 'adm:fm_menu' },
+    ],
+    [
+      { text: '🔄 Сменить режим', callback_data: 'adm:toggle_mode' },
+      { text: '🗳 Открыто/Тайно', callback_data: 'adm:toggle_vote' },
+    ],
+    [
+      { text: '⏱ Таймеры и Мин.игроки', callback_data: 'adm:timers' },
+      { text: '📌 Норма', callback_data: 'adm:norm' },
+    ],
+    [{ text: `🔐 Вайтлист: ${wl ? 'ВКЛ' : 'ВЫКЛ'}`, callback_data: 'adm:toggle_wl' }],
+    [
+      { text: '⬅️ Назад', callback_data: 'adm:back' },
+      { text: '🖥 В терминал', callback_data: 'adm:home' },
+    ],
+  ];
+  if (editMsgId) await editMsg(env.BOT_TOKEN, userId, editMsgId, text, buttons);
+  else await sendMsg(env.BOT_TOKEN, userId, text, buttons);
+}
+
 /** Найти персонажа: основные + добавленные админами */
 async function findChar(
   global: DurableObjectStub<import('./globalStore').GlobalStoreDO>,
   charId: string
 ): Promise<CharacterInfo | undefined> {
-  return (
-    CHARACTERS.find((c) => c.id === charId) ||
-    (await global.getCustomChars()).find((c) => c.id === charId)
-  );
+  return findCharById(charId, await global.getCustomChars());
 }
 
 /** Кто занял персонажа через /char: charId -> метки игроков */
@@ -198,7 +231,7 @@ function claimLine(
 ): string {
   if (rec && rec.status !== 'free') {
     const who = rec.holder ? ` · <i>${esc(rec.holder)}</i>` : '';
-    return `${ch.emoji} <b>${esc(ch.name)}</b> — ${statusLabel(rec.status)}${who}`;
+    return `${ch.emoji} <b>${esc(ch.name)}</b> — ${CLAIM_MARKS[rec.status]} ${statusLabel(rec.status).replace(/^[^\s]+\s/, '')}${who}`;
   }
   if (picks.length > 0) {
     const shown = picks.slice(0, 3).map((h) => esc(h)).join(', ');
@@ -249,7 +282,10 @@ async function renderRoleBookings(env: Env, userId: number, editMsgId?: number):
       ...(custom.length > 0 ? [{ text: `🎭 Свои (${custom.length})`, callback_data: 'adm:claimgroup:custom' } as InlineButton] : []),
     ],
     [{ text: '➕ Добавить своего персонажа', callback_data: 'adm:addchar' }],
-    [{ text: '⬅️ В терминал', callback_data: 'adm:home' }],
+    [
+      { text: '⬅️ Назад', callback_data: 'adm:back' },
+      { text: '🖥 В терминал', callback_data: 'adm:home' },
+    ],
   ];
 
   if (editMsgId) {
@@ -279,13 +315,19 @@ async function renderClaimGroup(
     title = '🎭 Свои варианты';
   }
 
+  const claims = await global.getClaims();
+  const picks = await pickLabels(global);
   const buttons: InlineButton[][] = [];
   for (let i = 0; i < chars.length; i += 2) {
     buttons.push(
-      chars.slice(i, i + 2).map((c) => ({
-        text: `${c.emoji} ${c.name}`,
-        callback_data: `adm:claim:${c.id}`,
-      }))
+      chars.slice(i, i + 2).map((c) => {
+        const mark = CLAIM_MARKS[claims[c.id]?.status || 'free'] || (picks.has(c.id) ? '💍' : '');
+        const label = `${c.emoji} ${c.name}${mark ? ' ' + mark : ''}`;
+        return {
+          text: label.length > 60 ? label.slice(0, 59) + '…' : label,
+          callback_data: `adm:claim:${c.id}`,
+        };
+      })
     );
   }
   if (chars.length === 0) {
@@ -293,12 +335,13 @@ async function renderClaimGroup(
   }
   buttons.push([
     { text: '➕ Добавить своего', callback_data: 'adm:addchar' },
-    { text: '⬅️ К списку', callback_data: 'adm:roles' },
+    { text: '⬅️ Назад', callback_data: 'adm:back' },
   ]);
 
   const text =
     `${title}\n\n` +
-    `<i>Нажмите на персонажа, чтобы сменить статус (💍/🌚/🪡) и указать, кто его занял.</i>`;
+    `Свободно — без метки · 💍 Занято · 🌚 Забронирован · 🪡 Админ\n\n` +
+    `<i>Нажмите на персонажа, чтобы сменить статус и указать, кто его занял.</i>`;
 
   if (msgId) {
     await editMsg(env.BOT_TOKEN, userId, msgId, text, buttons);
@@ -355,11 +398,25 @@ async function renderRoleDetail(
       },
     ],
     [{ text: '✍️ Указать, кто занял', callback_data: `adm:cholder:${charId}` }],
-    [
-      { text: '⬅️ К списку', callback_data: 'adm:roles' },
-      { text: '🖥 В терминал', callback_data: 'adm:home' },
-    ],
   ];
+  // Один тап вместо ввода @username: владельцем можно назначить игрока,
+  // который уже выбрал этого персонажа через /char
+  const owners = (await global.getCharOwners())
+    .filter((o) => o.charId === charId)
+    .slice(0, 6);
+  for (const o of owners) {
+    const label = o.username ? `@${o.username}` : o.name || `id${o.userId}`;
+    buttons.push([
+      {
+        text: `${booking?.holderId === o.userId ? '• ' : '👤 '}${label}`,
+        callback_data: `adm:hold:${charId}:${o.userId}`,
+      },
+    ]);
+  }
+  buttons.push([
+    { text: '⬅️ Назад', callback_data: 'adm:back' },
+    { text: '🖥 В терминал', callback_data: 'adm:home' },
+  ]);
 
   if (msgId) {
     await editMsg(env.BOT_TOKEN, userId, msgId, text, buttons);
@@ -650,6 +707,20 @@ export async function handleAdminInput(env: Env, msg: TgMessage): Promise<boolea
   return false;
 }
 
+/** Экраны, между которыми работает стек «⬅️ Назад» */
+const SCREEN_CMDS = new Set([
+  'home', 'settings', 'chats', 'fm_menu', 'timers', 'game_ctrl',
+  'roles', 'norm', 'guide', 'access', 'bans', 'stats',
+]);
+const SCREEN_PREFIXES = ['claimgroup:', 'claim:', 'clean:'];
+
+function screenKey(data: string): string | null {
+  if (!data.startsWith('adm:')) return null;
+  const key = data.slice(4);
+  if (SCREEN_CMDS.has(key) || SCREEN_PREFIXES.some((p) => key.startsWith(p))) return key;
+  return null;
+}
+
 export async function handleAdminCallback(
   env: Env,
   cbId: string,
@@ -668,6 +739,44 @@ export async function handleAdminCallback(
   if (session.awaitingInput) {
     session = { ...session, awaitingInput: undefined, pendingClaimId: undefined };
     await global.setAdminSession(userId, session);
+  }
+
+  if (data === 'adm:back') {
+    const stack = [...(session.navStack || [])];
+    const prev = stack.pop() || 'home';
+    session = { ...session, navStack: stack, screen: prev };
+    await global.setAdminSession(userId, session);
+    await dispatchAdminCallback(env, cbId, userId, msgId, `adm:${prev}`, session);
+    return;
+  }
+
+  const key = screenKey(data);
+  if (key) {
+    const stack = [...(session.navStack || [])];
+    if (key === 'home') stack.length = 0;
+    else if (session.screen && session.screen !== key) {
+      stack.push(session.screen);
+      if (stack.length > 16) stack.shift();
+    }
+    session = { ...session, navStack: stack, screen: key };
+    await global.setAdminSession(userId, session);
+  }
+
+  await dispatchAdminCallback(env, cbId, userId, msgId, data, session);
+}
+
+async function dispatchAdminCallback(
+  env: Env,
+  cbId: string,
+  userId: number,
+  msgId: number | undefined,
+  data: string,
+  session: AdminSession
+): Promise<void> {
+  const global = env.GLOBAL_STORE.get(env.GLOBAL_STORE.idFromName('global'));
+  if (!(await global.isAdmin(userId))) {
+    await answerCb(env.BOT_TOKEN, cbId, 'Доступ не выдан.', true);
+    return;
   }
   const parts = data.split(':');
   const cmd = parts[1];
@@ -689,10 +798,20 @@ export async function handleAdminCallback(
     return;
   }
 
+  // Кнопки, которым нужен выбранный чат: иначе молчаливое «ничего не произошло».
+  const CHAT_REQUIRED = [
+    'timers', 't', 'fm_menu', 'set_fm', 'toggle_mode', 'toggle_vote',
+    'g_skip', 'g_stop', 'stats', 'nd', 'norm_off',
+  ];
+  if (CHAT_REQUIRED.includes(cmd) && !session.selectedChatId) {
+    await answerCb(env.BOT_TOKEN, cbId, 'Сначала выберите чат: «💬 Выбрать чат».', true);
+    return;
+  }
+
   if (cmd === 'guide') {
     await answerCb(env.BOT_TOKEN, cbId);
-    await editMsg(env.BOT_TOKEN, userId, msgId!, GUIDE_TEXT, [
-      [{ text: '⬅️ В терминал', callback_data: 'adm:home' }],
+    await editMsg(env.BOT_TOKEN, userId, msgId, GUIDE_TEXT, [
+      [{ text: '⬅️ Назад', callback_data: 'adm:back' }],
     ]);
     return;
   }
@@ -703,9 +822,9 @@ export async function handleAdminCallback(
     await editMsg(
       env.BOT_TOKEN,
       userId,
-      msgId!,
+      msgId,
       '🤖 <b>Спросить Gemini</b>\nGemini знает всю админ-панель бота: статусы, чаты, рассылки, чистку, норму, варны. Отправьте вопрос следующим сообщением (или /cancel):',
-      [[{ text: '❌ Отмена', callback_data: 'adm:home' }]]
+      [[{ text: '❌ Отмена', callback_data: 'adm:back' }]]
     );
     return;
   }
@@ -716,9 +835,9 @@ export async function handleAdminCallback(
     await editMsg(
       env.BOT_TOKEN,
       userId,
-      msgId!,
+      msgId,
       '📣 <b>Во все чаты</b>\nОтправьте текст следующим сообщением — объявление придёт во все привязанные чаты (или /cancel):',
-      [[{ text: '❌ Отмена', callback_data: 'adm:home' }]]
+      [[{ text: '❌ Отмена', callback_data: 'adm:back' }]]
     );
     return;
   }
@@ -775,10 +894,16 @@ export async function handleAdminCallback(
     await editMsg(
       env.BOT_TOKEN,
       userId,
-      msgId!,
+      msgId,
       '✉️ Напишите сообщение следующим сообщением — оно придёт в чат от имени админ-состава (или /cancel):',
-      [[{ text: '❌ Отмена', callback_data: 'adm:chats' }]]
+      [[{ text: '❌ Отмена', callback_data: 'adm:back' }]]
     );
+    return;
+  }
+
+  if (cmd === 'settings') {
+    await answerCb(env.BOT_TOKEN, cbId);
+    await renderSettings(env, userId, msgId);
     return;
   }
 
@@ -818,9 +943,9 @@ export async function handleAdminCallback(
     await editMsg(
       env.BOT_TOKEN,
       userId,
-      msgId!,
+      msgId,
       '✍️ Отправьте норму за неделю — количество сообщений (или /cancel):',
-      [[{ text: '❌ Отмена', callback_data: 'adm:norm' }]]
+      [[{ text: '❌ Отмена', callback_data: 'adm:back' }]]
     );
     return;
   }
@@ -863,6 +988,22 @@ export async function handleAdminCallback(
     return;
   }
 
+  if (cmd === 'hold' && parts[2] && parts[3]) {
+    const charId = parts[2];
+    const holderId = Number(parts[3]);
+    const ch = await findChar(global, charId);
+    if (!ch || !Number.isFinite(holderId)) {
+      await answerCb(env.BOT_TOKEN, cbId, 'Не удалось определить игрока.', true);
+      return;
+    }
+    const owner = (await global.getCharOwners()).find((o) => o.userId === holderId);
+    const label = owner?.username ? `@${owner.username}` : owner?.name || `id${holderId}`;
+    await global.setClaim(charId, { status: 'taken', holder: label, holderId });
+    await answerCb(env.BOT_TOKEN, cbId, `Владелец роли: ${label}`);
+    await renderRoleDetail(env, userId, msgId, charId);
+    return;
+  }
+
   if (cmd === 'cholder') {
     const charId = parts[2] || '';
     const ch = await findChar(global, charId);
@@ -879,9 +1020,9 @@ export async function handleAdminCallback(
     await editMsg(
       env.BOT_TOKEN,
       userId,
-      msgId!,
+      msgId,
       `✍️ Персонаж: ${ch.emoji} <b>${esc(ch.name)}</b>\nОтправьте @username, ID или перешлите сообщение того, кто его занял (или /cancel):`,
-      [[{ text: '❌ Отмена', callback_data: `adm:claim:${charId}` }]]
+      [[{ text: '❌ Отмена', callback_data: 'adm:back' }]]
     );
     return;
   }
@@ -892,9 +1033,9 @@ export async function handleAdminCallback(
     await editMsg(
       env.BOT_TOKEN,
       userId,
-      msgId!,
+      msgId,
       '🎭 <b>Свой вариант персонажа</b>\nПришлите имя персонажа следующим сообщением (или /cancel).\n<i>Без глупостей — админ-состав отвечает за список.</i>',
-      [[{ text: '❌ Отмена', callback_data: 'adm:roles' }]]
+      [[{ text: '❌ Отмена', callback_data: 'adm:back' }]]
     );
     return;
   }
@@ -941,12 +1082,12 @@ export async function handleAdminCallback(
       { text: '➕ Выдать доступ', callback_data: 'adm:grant_ask' },
       { text: '➖ Забрать доступ', callback_data: 'adm:revoke_ask' },
     ]);
-    btns.push([{ text: '⬅️ Назад', callback_data: 'adm:home' }]);
+    btns.push([{ text: '⬅️ Назад', callback_data: 'adm:back' }]);
     await answerCb(env.BOT_TOKEN, cbId);
     await editMsg(
       env.BOT_TOKEN,
       userId,
-      msgId!,
+      msgId,
       `👥 <b>Доступ к терминалу ASUNARO</b>\n\n${body}\n\n` +
         `<i>👑 Владелец — всё · 🛡 Админ — всё, кроме доступа · 🧹 Модератор — бан-лист, объявления, варны, Gemini</i>\n` +
         `<i>🔒 Статус 👑 Владельца защищён: его нельзя снять или понизить в боте.</i>` +
@@ -962,9 +1103,9 @@ export async function handleAdminCallback(
     await editMsg(
       env.BOT_TOKEN,
       userId,
-      msgId!,
+      msgId,
       '➕ Пришлите числовой <b>Telegram ID</b> пользователя или <b>перешлите</b> любое его сообщение (или /cancel):',
-      [[{ text: '❌ Отмена', callback_data: 'adm:access' }]]
+      [[{ text: '❌ Отмена', callback_data: 'adm:back' }]]
     );
     return;
   }
@@ -975,9 +1116,9 @@ export async function handleAdminCallback(
     await editMsg(
       env.BOT_TOKEN,
       userId,
-      msgId!,
+      msgId,
       '➖ Пришлите числовой <b>Telegram ID</b>, у которого забрать доступ (или /cancel):',
-      [[{ text: '❌ Отмена', callback_data: 'adm:access' }]]
+      [[{ text: '❌ Отмена', callback_data: 'adm:back' }]]
     );
     return;
   }
@@ -1007,12 +1148,12 @@ export async function handleAdminCallback(
     if (chats.length === 0) {
       btns.push([{ text: '(пока нет чатов)', callback_data: 'adm:noop' }]);
     }
-    btns.push([{ text: '⬅️ Назад', callback_data: 'adm:home' }]);
+    btns.push([{ text: '⬅️ Назад', callback_data: 'adm:back' }]);
     await answerCb(env.BOT_TOKEN, cbId);
     await editMsg(
       env.BOT_TOKEN,
       userId,
-      msgId!,
+      msgId,
       '💬 <b>Привязанные чаты (флуды)</b>\nВыберите чат, одобрите допуск, отключите навсегда или напишите сообщение от админ-состава:',
       btns
     );
@@ -1039,7 +1180,7 @@ export async function handleAdminCallback(
     const curr = await global.getWhitelistOnly();
     await global.setWhitelistOnly(!curr);
     await answerCb(env.BOT_TOKEN, cbId, !curr ? 'Вайтлист включён' : 'Вайтлист выключен');
-    await renderAdminHome(env, userId, msgId);
+    await renderSettings(env, userId, msgId);
     return;
   }
 
@@ -1048,9 +1189,9 @@ export async function handleAdminCallback(
       const fm = FLOOR_MASTERS[id];
       return [{ text: `${fm.emoji} ${fm.name}`, callback_data: `adm:set_fm:${id}` }];
     });
-    btns.push([{ text: '⬅️ Назад', callback_data: 'adm:home' }]);
+    btns.push([{ text: '⬅️ Назад', callback_data: 'adm:back' }]);
     await answerCb(env.BOT_TOKEN, cbId);
-    await editMsg(env.BOT_TOKEN, userId, msgId!, '🎭 <b>Выберите Ведущего (Floor Master):</b>', btns);
+    await editMsg(env.BOT_TOKEN, userId, msgId, '🎭 <b>Выберите Ведущего (Floor Master):</b>', btns);
     return;
   }
 
@@ -1058,7 +1199,7 @@ export async function handleAdminCallback(
     const fmId = parts[2] as FloorMasterId;
     await global.updateChatSettings(session.selectedChatId, { floorMaster: fmId });
     await answerCb(env.BOT_TOKEN, cbId, `Ведущий: ${FLOOR_MASTERS[fmId].name}`);
-    await renderAdminHome(env, userId, msgId);
+    await renderSettings(env, userId, msgId);
     return;
   }
 
@@ -1067,7 +1208,7 @@ export async function handleAdminCallback(
     const next = s.mode === 'mafia' ? 'classic' : 'mafia';
     await global.updateChatSettings(session.selectedChatId, { mode: next });
     await answerCb(env.BOT_TOKEN, cbId, `Режим: ${next}`);
-    await renderAdminHome(env, userId, msgId);
+    await renderSettings(env, userId, msgId);
     return;
   }
 
@@ -1075,7 +1216,7 @@ export async function handleAdminCallback(
     const s = await global.getChatSettings(session.selectedChatId);
     await global.updateChatSettings(session.selectedChatId, { openVote: !s.openVote });
     await answerCb(env.BOT_TOKEN, cbId, !s.openVote ? 'Открытое голосование' : 'Тайное голосование');
-    await renderAdminHome(env, userId, msgId);
+    await renderSettings(env, userId, msgId);
     return;
   }
 
@@ -1102,10 +1243,10 @@ export async function handleAdminCallback(
         { text: `Мин: ${s.minPlayers}`, callback_data: 'adm:noop' },
         { text: '👥 Мин +1', callback_data: 'adm:t:min:1' },
       ],
-      [{ text: '⬅️ Назад', callback_data: 'adm:home' }],
+      [{ text: '⬅️ Назад', callback_data: 'adm:back' }],
     ];
     await answerCb(env.BOT_TOKEN, cbId);
-    await editMsg(env.BOT_TOKEN, userId, msgId!, '⏱ <b>Настройка таймеров и порога игроков:</b>', btns);
+    await editMsg(env.BOT_TOKEN, userId, msgId, '⏱ <b>Настройка таймеров и порога игроков:</b>', btns);
     return;
   }
 
@@ -1141,12 +1282,12 @@ export async function handleAdminCallback(
     await editMsg(
       env.BOT_TOKEN,
       userId,
-      msgId!,
+      msgId,
       `🎮 <b>Управление игрой в чате</b>\n${status}`,
       [
         [{ text: '▶️ Принудительный старт / Скип фазы', callback_data: 'adm:g_skip' }],
         [{ text: '🛑 Остановить игру немедленно', callback_data: 'adm:g_stop' }],
-        [{ text: '⬅️ Назад', callback_data: 'adm:home' }],
+        [{ text: '⬅️ Назад', callback_data: 'adm:back' }],
       ]
     );
     return;
@@ -1174,9 +1315,9 @@ export async function handleAdminCallback(
     await editMsg(
       env.BOT_TOKEN,
       userId,
-      msgId!,
+      msgId,
       '📢 <b>Голос Флор-мастера</b>\nОтправьте следующим сообщением текст для публикации во флуд (или /cancel):',
-      [[{ text: '❌ Отмена', callback_data: 'adm:home' }]]
+      [[{ text: '❌ Отмена', callback_data: 'adm:back' }]]
     );
     return;
   }
@@ -1191,12 +1332,12 @@ export async function handleAdminCallback(
             .join('\n')
         : '<i>Бан-лист пуст.</i>';
     await answerCb(env.BOT_TOKEN, cbId);
-    await editMsg(env.BOT_TOKEN, userId, msgId!, `🚫 <b>Бан-лист игроков:</b>\n${text}`, [
+    await editMsg(env.BOT_TOKEN, userId, msgId, `🚫 <b>Бан-лист игроков:</b>\n${text}`, [
       [
         { text: '➕ Забанить', callback_data: 'adm:ban_ask' },
         { text: '➖ Разбанить', callback_data: 'adm:unban_ask' },
       ],
-      [{ text: '⬅️ Назад', callback_data: 'adm:home' }],
+      [{ text: '⬅️ Назад', callback_data: 'adm:back' }],
     ]);
     return;
   }
@@ -1207,9 +1348,9 @@ export async function handleAdminCallback(
     await editMsg(
       env.BOT_TOKEN,
       userId,
-      msgId!,
+      msgId,
       '🚫 Отправьте числовой <b>Telegram ID</b> (можно через пробел указать причину) или просто <b>перешлите сообщение</b> нарушителя (или /cancel):',
-      [[{ text: '❌ Отмена', callback_data: 'adm:home' }]]
+      [[{ text: '❌ Отмена', callback_data: 'adm:back' }]]
     );
     return;
   }
@@ -1220,9 +1361,9 @@ export async function handleAdminCallback(
     await editMsg(
       env.BOT_TOKEN,
       userId,
-      msgId!,
+      msgId,
       '✅ Отправьте числовой <b>Telegram ID</b> для разбана (или /cancel):',
-      [[{ text: '❌ Отмена', callback_data: 'adm:home' }]]
+      [[{ text: '❌ Отмена', callback_data: 'adm:back' }]]
     );
     return;
   }
@@ -1239,8 +1380,8 @@ export async function handleAdminCallback(
             .join('\n')
         : '<i>Статистика пока пуста.</i>';
     await answerCb(env.BOT_TOKEN, cbId);
-    await editMsg(env.BOT_TOKEN, userId, msgId!, `📊 <b>Статистика выбранного чата:</b>\n${body}`, [
-      [{ text: '⬅️ Назад', callback_data: 'adm:home' }],
+    await editMsg(env.BOT_TOKEN, userId, msgId, `📊 <b>Статистика выбранного чата:</b>\n${body}`, [
+      [{ text: '⬅️ Назад', callback_data: 'adm:back' }],
     ]);
     return;
   }
@@ -1248,7 +1389,7 @@ export async function handleAdminCallback(
   if (cmd === 'logout') {
     await global.logoutAdmin(userId);
     await answerCb(env.BOT_TOKEN, cbId, 'Терминал закрыт.');
-    await editMsg(env.BOT_TOKEN, userId, msgId!, '🔒 Терминал ASUNARO закрыт.');
+    await editMsg(env.BOT_TOKEN, userId, msgId, '🔒 Терминал ASUNARO закрыт.');
     return;
   }
 

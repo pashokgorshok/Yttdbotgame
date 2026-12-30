@@ -1,18 +1,19 @@
 import { Env } from './types';
-import { ROLES, getChar } from './yttdData';
+import { CLAIM_MARKS, ROLES, findChar, getChar } from './yttdData';
 import { askGemini, askGeminiAdmin } from './gemini';
 import {
   TgUpdate,
   TgMessage,
   TgUser,
   answerCb,
+  deleteMsg,
   editMsg,
   esc,
   forwardMsg,
+  getChatHistory,
   isTgChatAdmin,
   sendMsg,
   tgCall,
-  deleteMsg,
   userLink,
 } from './telegram';
 import {
@@ -21,9 +22,6 @@ import {
   renderAdminHome,
 } from './adminPanel';
 import { getWeek } from './cleanup';
-
-export { GlobalStoreDO } from './globalStore';
-export { GameRoomDO } from './gameRoom';
 
 function rulesText(withAutoDeleteNote = false, weeklyNorm = 0): string {
   const note = withAutoDeleteNote
@@ -91,8 +89,8 @@ async function handleMembership(
 
 /**
  * Репорт: /report в ответ на сообщение.
- * Формат в ЛС админов: «Кинул репорт», «Репорт на», затем само сообщение
- * (текст, фото, стикер, гифка, звук — пересылаются как есть).
+ * В ЛС каждого админа уходит полноценное сообщение: кто пожаловался, на кого,
+ * из какого чата + само сообщение (копированием/пересылкой, а при неудаче — текстом).
  */
 async function handleReport(
   env: Env,
@@ -122,35 +120,69 @@ async function handleReport(
   const reporter = msg.from;
   if (!reporter) return;
   const offender = target.from;
+  const link =
+    chatId <= -100 && target.message_id
+      ? `\n🔗 <a href="https://t.me/c/${String(chatId).slice(4)}/${target.message_id}">Открыть в чате</a>`
+      : '';
   const header =
     `🚨 <b>НОВЫЙ РЕПОРТ</b>\n` +
     `Кинул репорт: ${userLink(reporter.id, reporter.first_name)}\n` +
     `Репорт на: ${offender ? userLink(offender.id, offender.first_name) : '<i>неизвестно</i>'}\n` +
-    `💬 Чат: ${esc(msg.chat.title || String(chatId))}`;
+    `💬 Чат: ${esc(msg.chat.title || String(chatId))}` +
+    (reporter.username ? ` (@${esc(reporter.username)})` : '') +
+    link;
+
+  // Текст жалобы обязательно попадает в ЛС, даже если копирование запрещено
+  const content = target.text || target.caption || '';
+  const fallback = content
+    ? `<i>Содержимое сообщения:</i>\n<blockquote>${esc(content)}</blockquote>`
+    : '<i>Сообщение без текста (фото, стикер, голосовое и т.п.).</i>';
 
   let delivered = 0;
+  const deliveredTo: string[] = [];
+  const failedTo: string[] = [];
   for (const a of admins) {
-    const sent = await sendMsg(env.BOT_TOKEN, a.id, header);
-    if (sent) delivered += 1;
-    if (target.message_id) {
-      // Пересылка сохраняет любой тип содержимого (фото, стикер, гифка, звук)
-      const ok = await forwardMsg(env.BOT_TOKEN, chatId, target.message_id, a.id);
-      if (!ok && target.text) {
-        await sendMsg(
-          env.BOT_TOKEN,
-          a.id,
-          `<i>Содержимое сообщения (пересылка не удалась):</i>\n<blockquote>${esc(target.text)}</blockquote>`
-        );
+    const label = a.name ? esc(a.name) : `<code>${a.id}</code>`;
+    try {
+      const sent = await sendMsg(env.BOT_TOKEN, a.id, header);
+      if (!sent) {
+        failedTo.push(label);
+        continue;
       }
+      delivered += 1;
+      deliveredTo.push(label);
+      const copied = target.message_id
+        ? await forwardMsg(env.BOT_TOKEN, chatId, target.message_id, a.id)
+        : false;
+      if (!copied) await sendMsg(env.BOT_TOKEN, a.id, fallback);
+    } catch (err) {
+      console.error('Report delivery error:', err);
+      failedTo.push(label);
     }
+  }
+
+  // Страховка: если в ЛС не ушло ни одного репорта (админы не нажимали /start у бота),
+  // оставляем жалобу в самом чате, чтобы она не потерялась
+  if (delivered === 0) {
+    const emergency = await sendMsg(
+      env.BOT_TOKEN,
+      chatId,
+      `🚨 <b>Репорт</b> (в ЛС админам не доставлено — им нужно один раз нажать /start у бота)\n` +
+        `${header.replace('🚨 <b>НОВЫЙ РЕПОРТ</b>\n', '')}\n` +
+        fallback
+    );
+    if (emergency) await global.scheduleAutoDelete(chatId, emergency.message_id, 600);
   }
 
   const confirm = await sendMsg(
     env.BOT_TOKEN,
     chatId,
-    delivered > 0
-      ? `✅ Репорт отправлен админ-составу (${delivered}).`
-      : '⚠️ Не удалось доставить репорт — попробуйте позже.'
+    (delivered > 0
+      ? `✅ Репорт отправлен админ-составу (${delivered}): ${deliveredTo.join(', ')}.`
+      : '⚠️ В ЛС доставить не удалось — репорт оставлен в чате.') +
+      (failedTo.length
+        ? `\n⚠️ Не дошло: ${failedTo.join(', ')} — этим админам нужно нажать /start у бота.`
+        : '')
   );
   if (confirm) await global.scheduleAutoDelete(chatId, confirm.message_id, 30);
   if (msg.message_id) await global.scheduleAutoDelete(chatId, msg.message_id, 30);
@@ -161,29 +193,30 @@ export default {
     const url = new URL(request.url);
 
     // Удобная привязка вебхука: https://<worker>.workers.dev/setup?key=<секрет>
-    // Секрет берётся из переменных ADMIN_PASSWORD или WEBHOOK_SECRET (дефолта больше нет)
+    // Секрет берётся из ADMIN_PASSWORD или WEBHOOK_SECRET; WEBHOOK_SECRET обязателен
     if (url.pathname === '/setup') {
-      const key = url.searchParams.get('key');
+      const key = url.searchParams.get('key') || '';
       const expected = (env.ADMIN_PASSWORD || env.WEBHOOK_SECRET || '').trim();
-      if (!expected || key !== expected) {
+      if (!expected || !env.WEBHOOK_SECRET || key.length !== expected.length || key !== expected) {
         return new Response('Forbidden', { status: 403 });
       }
       const webhookUrl = `${url.origin}/webhook`;
-      const payload: Record<string, unknown> = { url: webhookUrl };
-      if (env.WEBHOOK_SECRET) payload.secret_token = env.WEBHOOK_SECRET;
-      const res = await tgCall(env.BOT_TOKEN, 'setWebhook', payload);
-      return Response.json({ webhookUrl, telegram: res });
+      const res = await tgCall(env.BOT_TOKEN, 'setWebhook', {
+        url: webhookUrl,
+        secret_token: env.WEBHOOK_SECRET,
+        allowed_updates: ['message', 'edited_message', 'callback_query'],
+      });
+      return Response.json({ ok: res.ok, webhookUrl, description: res.description });
     }
 
     if (request.method !== 'POST' || url.pathname !== '/webhook') {
       return new Response('YTTD ASUNARO Bot is running.', { status: 200 });
     }
 
-    if (env.WEBHOOK_SECRET) {
-      const header = request.headers.get('X-Telegram-Bot-Api-Secret-Token');
-      if (header !== env.WEBHOOK_SECRET) {
-        return new Response('Unauthorized', { status: 401 });
-      }
+    // Без WEBHOOK_SECRET вебхук не принимаем: иначе апдейты может подделать кто угодно
+    const header = request.headers.get('X-Telegram-Bot-Api-Secret-Token') || '';
+    if (!env.WEBHOOK_SECRET || header.length !== env.WEBHOOK_SECRET.length || header !== env.WEBHOOK_SECRET) {
+      return new Response('Unauthorized', { status: 401 });
     }
 
     // Ошибка не должна заставлять Telegram слать один и тот же апдейт по кругу
@@ -215,14 +248,44 @@ async function handleUpdate(env: Env, update: TgUpdate): Promise<void> {
         return;
       }
       if (data.startsWith('charsec:')) {
-  const [, chatIdStr, sec, pageStr] = data.split(':');
-  const page = Number(pageStr) || 0;
-  const cid = Number(chatIdStr) || 0;
-  const room = env.GAME_ROOM.get(env.GAME_ROOM.idFromName(cid ? `chat:${cid}` : 'pm-helper'));
-  // передаём message_id, чтобы редактировать
-  await room.sendCharPickerPm(user.id, cid || undefined, sec, page, cb.message?.message_id);
-  await answerCb(env.BOT_TOKEN, cb.id);
-  return;
+        const [, chatIdStr, sec, pageStr] = data.split(':');
+        const page = Math.max(0, Number(pageStr) || 0);
+        const cid = Number(chatIdStr) || 0;
+        const room = env.GAME_ROOM.get(env.GAME_ROOM.idFromName(cid ? `chat:${cid}` : 'pm-helper'));
+        await room.sendCharPickerPm(user.id, cid || undefined, sec, page, cb.message?.message_id);
+        await answerCb(env.BOT_TOKEN, cb.id);
+        return;
+      }
+
+      if (data === 'diag:report') {
+        if (!(await global.isAdmin(user.id))) {
+          await answerCb(env.BOT_TOKEN, cb.id, 'Только для админ-состава.', true);
+          return;
+        }
+        const admins = await global.listAdmins();
+        let okCount = 0;
+        const failed: string[] = [];
+        for (const a of admins) {
+          const sent = await sendMsg(
+            env.BOT_TOKEN,
+            a.id,
+            '🧪 <b>Тест репорта</b>\n' +
+              'Это проверочное сообщение из /diag.\n' +
+              'Если вы его видите — /report и сигналы о занятых ролях будут приходить вам в ЛС.'
+          );
+          if (sent) okCount += 1;
+          else failed.push(`<code>${a.id}</code>`);
+        }
+        await answerCb(env.BOT_TOKEN, cb.id, `Доставлено ${okCount}/${admins.length}`, okCount === 0);
+        await sendMsg(
+          env.BOT_TOKEN,
+          user.id,
+          okCount === admins.length
+            ? `✅ Тест репорта: доставлено всем админам (${okCount}).`
+            : `⚠️ Тест репорта: доставлено ${okCount}/${admins.length}.` +
+                (failed.length ? `\nНе дошло: ${failed.join(', ')} — им нужно нажать /start у бота.` : '')
+        );
+        return;
       }
 
       if (data === 'noop') {
@@ -230,17 +293,75 @@ async function handleUpdate(env: Env, update: TgUpdate): Promise<void> {
         return;
       }
 
-      if (data.startsWith('setchar:')) {
-        const [, chatIdStr, charId] = data.split(':');
-        // Персонаж занят (💍/🌚/🪡 в «Записи ролей» или выбрал другой игрок) — окно уведомления
-        const owner = await global.getClaimOwner(charId, user.id);
-        if (owner) {
-          const taken = getChar(charId);
-          const who = owner.name;
+      if (data.startsWith('unclaim:')) {
+        const charId = data.split(':')[1] || '';
+        const ch = findChar(charId, await global.getCustomChars()) || {
+          emoji: '🎭',
+          name: charId || 'персонаж',
+        };
+        const res = await global.releaseChar(user.id, charId);
+        if (res === 'released') {
+          await answerCb(env.BOT_TOKEN, cb.id, 'Роль освобождена');
+          if (cb.message?.message_id) {
+            await editMsg(
+              env.BOT_TOKEN,
+              user.id,
+              cb.message.message_id,
+              `✅ Роль ${ch.emoji} <b>${esc(ch.name)}</b> освобождена — её может занять другой игрок.\n` +
+                `<i>Выбрать нового персонажа: /char</i>`,
+              [[{ text: '⬅️ К списку персонажей', callback_data: 'charsec:0:canon:0' }]]
+            );
+          }
+        } else if (res === 'admin-locked') {
+          await answerCb(env.BOT_TOKEN, cb.id, 'Ваш выбор снят, но бронь админ-состава осталась.', true);
+          if (cb.message?.message_id) {
+            await editMsg(
+              env.BOT_TOKEN,
+              user.id,
+              cb.message.message_id,
+              `✅ Ваш выбор ${ch.emoji} <b>${esc(ch.name)}</b> снят.\n` +
+                `⛔ Роль осталась закреплённой админ-составом — её снимут в «🎭 Запись ролей».\n` +
+                `<i>Выбрать другого персонажа: /char</i>`
+            );
+          }
+        } else {
           await answerCb(
             env.BOT_TOKEN,
             cb.id,
-            `⛔ Персонаж ${taken.emoji} ${taken.name} уже занят: ${who}`,
+            'Эта роль закреплена админ-составом — попросите админа снять бронь в «🎭 Запись ролей».',
+            true
+          );
+        }
+        return;
+      }
+
+      if (data.startsWith('setchar:')) {
+        const [, chatIdStr, charId] = data.split(':');
+        const ch = findChar(charId, await global.getCustomChars());
+        if (!ch) {
+          await answerCb(env.BOT_TOKEN, cb.id, '⛔ Такого персонажа нет в списке.', true);
+          return;
+        }
+        // Персонаж занят (💍/🌚/🪡 в «Записи ролей» или выбрал другой игрок)
+        const owner = await global.getClaimOwner(charId, user.id);
+        if (owner) {
+          const mark = CLAIM_MARKS[owner.status] || '💍';
+          // Пишем в ЛС тому, кто занял роль; если владельца нет — сигнал админ-составу
+          const sent = await global.notifyClaimAttempt(charId, user);
+          const note =
+            sent === 'owner+admins'
+              ? `Уведомление ушло владельцу роли и админ-составу — если роль не его, её освободят.`
+              : sent === 'owner'
+                ? `Тому, кто занял роль, отправлено уведомление — если это не он, пусть освободит роль.`
+                : sent === 'admins'
+                  ? `Админ-составу отправлен запрос: бронь без владельца — её снимут или назначат хозяина.`
+                  : `Повторный запрос — уведомление уже отправлено недавно (антиспам 2 мин).`;
+          await answerCb(
+            env.BOT_TOKEN,
+            cb.id,
+            `⛔ ${ch.emoji} ${ch.name} ${mark} уже занят` +
+              (owner.userId ? `: ${owner.name}.\n` : ` (бронь админ-состава).\n`) +
+              note,
             true
           );
           return;
@@ -252,7 +373,6 @@ async function handleUpdate(env: Env, update: TgUpdate): Promise<void> {
           const room = env.GAME_ROOM.get(env.GAME_ROOM.idFromName(`chat:${cid}`));
           msgText = await room.setPlayerCharInLobby(user.id, charId);
         }
-        const ch = getChar(charId);
         await answerCb(env.BOT_TOKEN, cb.id, 'Персонаж обновлён!');
         if (cb.message?.message_id) {
           // Запоминаем карточку и показываем подтверждение на ней же —
@@ -271,7 +391,16 @@ async function handleUpdate(env: Env, update: TgUpdate): Promise<void> {
 
       if (data.startsWith('n:')) {
         const [, chatIdStr, act, target] = data.split(':');
-        const room = env.GAME_ROOM.get(env.GAME_ROOM.idFromName(`chat:${chatIdStr}`));
+        if (!['k', 'c', 'p', 's', 'f', 'back'].includes(act)) {
+          await answerCb(env.BOT_TOKEN, cb.id);
+          return;
+        }
+        const cid = Number(chatIdStr);
+        if (!Number.isFinite(cid) || cid === 0) {
+          await answerCb(env.BOT_TOKEN, cb.id);
+          return;
+        }
+        const room = env.GAME_ROOM.get(env.GAME_ROOM.idFromName(`chat:${cid}`));
         await room.handleNightPmAction(cb.id, cb.message?.message_id, user.id, act, target);
         return;
       }
@@ -349,7 +478,66 @@ async function handleUpdate(env: Env, update: TgUpdate): Promise<void> {
       return;
     }
 
-    if (text.startsWith('/start')) {
+    if (text === '/diag' || text === '/check') {
+      if (!(await global.isAdmin(user.id))) {
+        await sendMsg(env.BOT_TOKEN, user.id, '🔐 Диагностика доступна только админ-составу.');
+        return;
+      }
+      const lines: string[] = ['🩺 <b>Диагностика бота</b>', ''];
+      // 1. Токен и связь с Telegram
+      const me = await tgCall<{ id: number; username?: string }>(env.BOT_TOKEN, 'getMe', {});
+      lines.push(
+        me.ok
+          ? `✅ Токен и связь: @${esc(me.result?.username || 'бот')}`
+          : `❌ getMe: ${esc(me.description || 'нет ответа')}`
+      );
+      // 2. Вебхук
+      const hook = await tgCall<{ url?: string; pending_update_count?: number; last_error_message?: string }>(
+        env.BOT_TOKEN,
+        'getWebhookInfo',
+        {}
+      );
+      if (hook.ok) {
+        lines.push(
+          `🌐 Вебхук: ${hook.result?.url ? esc(hook.result.url) : '<i>не задан (long polling?)</i>'}` +
+            (hook.result?.last_error_message ? `\n⚠️ Ошибка: ${esc(hook.result.last_error_message)}` : '')
+        );
+      }
+      // 3. Доставка в ЛС админам — то, без чего не работают /report и сигналы о ролях
+      const admins = await global.listAdmins();
+      lines.push('', `👥 <b>Админ-состав (${admins.length}):</b>`);
+      for (const a of admins) {
+        const probe = await tgCall(env.BOT_TOKEN, 'sendChatAction', { chat_id: a.id, action: 'typing' });
+        lines.push(
+          `${probe.ok ? '✅' : '❌'} <code>${a.id}</code> ${esc(a.name || '')} — ${a.role}` +
+            (probe.ok ? '' : `: ${esc(probe.description || 'ЛС закрыта — нажмите /start у бота')}`)
+        );
+      }
+      // 4. Роли: сколько закреплено и сколько игроков выбрали персонажа
+      const claims = await global.getClaims();
+      const busy = Object.entries(claims).filter(([, c]) => c.status !== 'free');
+      const owners = await global.getCharOwners();
+      lines.push(
+        '',
+        `🎭 Занятых/забронированных ролей: <b>${busy.length}</b>`,
+        `👤 Игроков с выбранным персонажем: <b>${owners.length}</b>`,
+        `<i>Сигнал о занятой роли уходит владельцу, если он выбран через /char, иначе — админ-составу.</i>`
+      );
+      // 5. Gemini
+      lines.push(
+        '',
+        env.GEMINI_API_KEY
+          ? `🤖 Gemini: ключ задан${env.GEMINI_MODEL ? `, модель ${esc(env.GEMINI_MODEL)}` : ''}`
+          : '⚠️ Gemini: ключ не задан'
+      );
+      lines.push('', `<i>Если у админа ❌ — он должен один раз нажать /start у бота.</i>`);
+      await sendMsg(env.BOT_TOKEN, user.id, lines.join('\n'), [
+        [{ text: '📨 Тест репорта', callback_data: 'diag:report' }],
+      ]);
+      return;
+    }
+
+    if (text.split(/[@\s]/)[0].toLowerCase() === '/start') {
       const param = text.split(/\s+/)[1] || '';
       if (param.startsWith('join_')) {
         const chatId = Number(param.slice(5));
@@ -388,7 +576,8 @@ async function handleUpdate(env: Env, update: TgUpdate): Promise<void> {
 
     // ИИ-помощник (Gemini) в ЛС — ответ остаётся навсегда.
     // Админ-состав получает Gemini с полной инструкцией по админ-панели
-    if (text.startsWith('/ai') || text.startsWith('/ask')) {
+    const pmCmd = text.split(/[@\s]/)[0].toLowerCase();
+    if (pmCmd === '/ai' || pmCmd === '/ask') {
       const question = text.split(/\s+/).slice(1).join(' ').trim();
       if (!question) {
         await sendMsg(
@@ -426,9 +615,12 @@ async function handleUpdate(env: Env, update: TgUpdate): Promise<void> {
       return;
     }
 
+    const cmd = text.split(/[@\s]/)[0].toLowerCase();
+    // Репорт и служебные команды не должны исчезать из-за ночного/посмертного мута
+    const muteExempt = cmd === '/report' || cmd === '/жалоба';
     // Ограничение чата: ночь — все молчат, мёртвые — молчат всегда во время игры
     // Админы чата и бот-админы могут писать
-    const muteReason = await room.getMuteReason(msg.from.id);
+    const muteReason = muteExempt ? null : await room.getMuteReason(msg.from.id);
     if (muteReason) {
       const isBotAdm = await global.isAdmin(msg.from.id);
       const isChatAdm = await isTgChatAdmin(env.BOT_TOKEN, chatId, msg.from.id);
@@ -446,7 +638,6 @@ async function handleUpdate(env: Env, update: TgUpdate): Promise<void> {
       return;
     }
 
-    const cmd = text.split(/[@\s]/)[0].toLowerCase();
     if (cmd === '/newgame' || cmd === '/game' || cmd === '/yttd') {
       await room.openLobby(chatId, chatTitle, msg.from);
       return;
@@ -564,7 +755,7 @@ async function handleUpdate(env: Env, update: TgUpdate): Promise<void> {
 
     if (cmd === '/info') {
       const target = msg.reply_to_message?.from || msg.from;
-      const ch = getChar(await global.getFavoriteChar(target.id));
+      const ch = getChar(await global.getFavoriteChar(target.id), await global.getCustomChars());
       const warns = await global.getWarns(chatId, target.id);
       const { counts } = await global.getWeekActivity(chatId, getWeek().key);
       const weekMsgs = counts[String(target.id)] || 0;
@@ -595,10 +786,13 @@ async function handleUpdate(env: Env, update: TgUpdate): Promise<void> {
         return;
       }
       const n = Math.max(1, Math.min(50, Number(text.split(/\s+/)[1]) || 10));
-      for (let i = 0; i < n; i++) {
-        await deleteMsg(env.BOT_TOKEN, chatId, msg.message_id - i);
+      // ID сообщений в Telegram не идут подряд — берём реальные id из истории
+      const ids = await getChatHistory(env.BOT_TOKEN, chatId, n + 1);
+      let removed = 0;
+      for (const id of ids) {
+        if (await deleteMsg(env.BOT_TOKEN, chatId, id)) removed += 1;
       }
-      const sent = await sendMsg(env.BOT_TOKEN, chatId, `🧹 Удалено сообщений: <b>${n}</b>`);
+      const sent = await sendMsg(env.BOT_TOKEN, chatId, `🧹 Удалено сообщений: <b>${removed}</b>`);
       if (sent) await global.scheduleAutoDelete(chatId, sent.message_id, 15);
       return;
     }

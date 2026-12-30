@@ -1,17 +1,19 @@
-// Точка входа воркера: исправления поверх GameRoomDO и GlobalStoreDO
+// Точка входа воркера: исправления поверх базовых Durable Objects
 import { GameRoomDO as BaseRoom } from './gameRoom';
-import { GlobalStoreDO as BaseStore } from './globalStore';
-import { GameState, PmUserRecord } from './types';
+import { GlobalStoreDO } from './globalStore';
+import { GameState } from './types';
 import { TgUser, answerCb } from './telegram';
 
 export { default } from './index';
+// Очередь и все исправления GlobalStoreDO встроены в сам класс
+export { GlobalStoreDO };
 
 export class GameRoomDO extends BaseRoom {
   /** Все действия, меняющие игру, выполняются строго по одному */
   private queue: Promise<unknown> = Promise.resolve();
 
   private locked<T>(fn: () => Promise<T>): Promise<T> {
-    const run = this.queue.then(fn);
+    const run = this.queue.then(fn, fn);
     this.queue = run.catch(() => undefined);
     return run;
   }
@@ -69,30 +71,5 @@ export class GameRoomDO extends BaseRoom {
       }
       await super.handleNightPmAction(cbId, msgId, userId, act, target);
     });
-  }
-}
-
-export class GlobalStoreDO extends BaseStore {
-  private async pmUser(userId: number): Promise<PmUserRecord | undefined> {
-    const map = await this.ctx.storage.get<Record<string, PmUserRecord>>('pmUsers');
-    return map?.[String(userId)];
-  }
-
-  /** Не теряем id карточки выбора персонажа */
-  async registerPmUser(user: TgUser): Promise<void> {
-    const cardId = (await this.pmUser(user.id))?.charPickMsgId;
-    await super.registerPmUser(user);
-    if (cardId) await this.setCharPickMsgId(user.id, cardId);
-  }
-
-  /** Записанный по @username или ID может выбрать своего персонажа */
-  async getClaimOwner(charId: string, excludeUserId?: number) {
-    const rec = (await this.getClaims())[charId];
-    if (excludeUserId && rec && rec.status !== 'free' && !rec.holderId && rec.holder) {
-      const holder = rec.holder.trim().toLowerCase().replace(/^@/, '');
-      const username = (await this.pmUser(excludeUserId))?.username?.toLowerCase();
-      if (holder === String(excludeUserId) || holder === username) return undefined;
-    }
-    return super.getClaimOwner(charId, excludeUserId);
   }
 }

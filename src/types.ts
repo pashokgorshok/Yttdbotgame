@@ -30,8 +30,8 @@ export interface Env {
   GEMINI_API_KEY?: string;
   GEMINI_MODEL?: string;
   WEBHOOK_SECRET?: string;
-  GLOBAL_STORE: DurableObjectNamespace<import('./globalStore').GlobalStoreDO>;
-  GAME_ROOM: DurableObjectNamespace<import('./gameRoom').GameRoomDO>;
+  GLOBAL_STORE: DurableObjectNamespace<import('./entry').GlobalStoreDO>;
+  GAME_ROOM: DurableObjectNamespace<import('./entry').GameRoomDO>;
 }
 
 export interface ChatSettings {
@@ -76,6 +76,9 @@ export interface AdminSession {
     | 'addchar';
   /** Персонаж «Записи ролей», для которого ждём ввод (кто занял) */
   pendingClaimId?: string;
+  /** Текущий экран и стек навигации для кнопки «⬅️ Назад» */
+  screen?: string;
+  navStack?: string[];
 }
 
 /** Иерархия доступа к админ-панели */

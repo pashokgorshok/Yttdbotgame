@@ -16,12 +16,51 @@ import {
   RoleBookingStatus,
   WarnRecord,
 } from './types';
-import { deleteMsg, tgCall, TgUser } from './telegram';
-import { CHARACTERS, DEFAULT_CLAIMS, DEFAULT_SETTINGS } from './yttdData';
+import { deleteMsg, esc, sendMsg, tgCall, TgUser } from './telegram';
+import { CHARACTERS, CLAIM_MARKS, DEFAULT_CLAIMS, DEFAULT_SETTINGS, getChar } from './yttdData';
+
+/** Минимальный интервал между повторными уведомлениями об одной и той же попытке */
+const CLAIM_NOTICE_COOLDOWN_MS = 120_000;
 
 export class GlobalStoreDO extends DurableObject<Env> {
+  /** Очередь сериализует все RPC-вызовы: параллельные read-modify-write не теряют данные */
+  private queue: Promise<unknown> = Promise.resolve();
+
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
+    this.installQueue();
+  }
+
+  private locked<T>(fn: () => Promise<T>): Promise<T> {
+    const run = this.queue.then(fn, fn);
+    this.queue = run.catch(() => undefined);
+    return run;
+  }
+
+  /**
+   * Durable Object вызывает RPC-методы напрямую на экземпляре, поэтому оборачиваем
+   * собственные методы прототипа в очередь здесь. Внутренние вызовы идут только
+   * через приватные _-реализации, чтобы не было повторного захвата очереди.
+   */
+  private installQueue(): void {
+    const skip = new Set([
+      'constructor',
+      'locked',
+      'installQueue',
+      'getMap',
+      'getAdminList',
+      'getActivity',
+      'parseAdminIds',
+      'installQueue',
+    ]);
+    for (const name of Object.getOwnPropertyNames(GlobalStoreDO.prototype)) {
+      if (skip.has(name) || name.startsWith('_')) continue;
+      const proto = GlobalStoreDO.prototype as unknown as Record<string, unknown>;
+      const original = proto[name];
+      if (typeof original !== 'function') continue;
+      (this as unknown as Record<string, unknown>)[name] = (...args: unknown[]) =>
+        this.locked(() => (original as (...a: unknown[]) => Promise<unknown>).apply(this, args));
+    }
   }
 
   private async getMap<T>(key: string): Promise<Record<string, T>> {
@@ -48,6 +87,7 @@ export class GlobalStoreDO extends DurableObject<Env> {
       username: user.username,
       firstName: user.first_name,
       favoriteCharId: prev?.favoriteCharId,
+      charPickMsgId: prev?.charPickMsgId,
     };
     await this.ctx.storage.put('pmUsers', map);
   }
@@ -99,20 +139,6 @@ export class GlobalStoreDO extends DurableObject<Env> {
     return out;
   }
 
-  /** Кто занял персонажа (кроме самого userId, чтобы свой выбор не блокировался) */
-  async getCharOwner(
-    charId: string,
-    excludeUserId?: number
-  ): Promise<{ userId: number; name: string; username?: string } | undefined> {
-    const map = await this.getMap<PmUserRecord>('pmUsers');
-    for (const rec of Object.values(map)) {
-      if (rec.favoriteCharId === charId && rec.id !== excludeUserId) {
-        return { userId: rec.id, name: rec.firstName || `id${rec.id}`, username: rec.username };
-      }
-    }
-    return undefined;
-  }
-
   /** id последней карточки выбора персонажа — её редактируем, чтобы не копился столбик */
   async getCharPickMsgId(userId: number): Promise<number | undefined> {
     const map = await this.getMap<PmUserRecord>('pmUsers');
@@ -137,37 +163,21 @@ export class GlobalStoreDO extends DurableObject<Env> {
       .filter((n) => Number.isFinite(n) && n > 0);
   }
 
+  /** Объединение ADMIN_IDS и выданных через панель, без записи на чтении */
   private async getAdminList(): Promise<number[]> {
-    // Отозванные через панель ID не должны возвращаться из ADMIN_IDS
     const revoked = (await this.ctx.storage.get<number[]>('revokedAdmins')) || [];
     const envIds = this.parseAdminIds(this.env.ADMIN_IDS).filter((id) => !revoked.includes(id));
     let admins = await this.ctx.storage.get<number[]>('admins');
-    if (admins === undefined) {
-      admins = envIds;
-      await this.ctx.storage.put('admins', admins);
-      return admins;
-    }
-    if (admins.length === 0 && envIds.length > 0) {
-      await this.ctx.storage.put('admins', envIds);
-      return envIds;
-    }
-    const missing = envIds.filter((id) => !admins!.includes(id));
-    if (missing.length > 0) {
-      admins = [...admins!, ...missing];
-      await this.ctx.storage.put('admins', admins);
-    }
-    return admins!;
+    if (admins === undefined) admins = envIds;
+    else admins = [...admins.filter((id) => !revoked.includes(id)), ...envIds.filter((id) => !admins!.includes(id))];
+    return [...new Set(admins)];
   }
 
   async isAdmin(userId: number): Promise<boolean> {
     return (await this.getAdminList()).includes(userId);
   }
 
-  /**
-   * Статус админа: owner > admin > mod.
-   * Админы из ADMIN_IDS считаются владельцами, выданные через панель — по записи.
-   */
-  async getAdminRole(userId: number): Promise<AdminRole | null> {
+  private async _getAdminRole(userId: number): Promise<AdminRole | null> {
     const admins = await this.getAdminList();
     if (!admins.includes(userId)) return null;
     const roles = await this.getMap<AdminRole>('adminRoles');
@@ -177,10 +187,22 @@ export class GlobalStoreDO extends DurableObject<Env> {
     return envIds.includes(userId) ? 'owner' : 'admin';
   }
 
-  async setAdminRole(userId: number, role: AdminRole): Promise<void> {
+  /**
+   * Статус админа: owner > admin > mod.
+   * Админы из ADMIN_IDS считаются владельцами, выданные через панель — по записи.
+   */
+  async getAdminRole(userId: number): Promise<AdminRole | null> {
+    return this._getAdminRole(userId);
+  }
+
+  private async _setAdminRole(userId: number, role: AdminRole): Promise<void> {
     const roles = await this.getMap<AdminRole>('adminRoles');
     roles[String(userId)] = role;
     await this.ctx.storage.put('adminRoles', roles);
+  }
+
+  async setAdminRole(userId: number, role: AdminRole): Promise<void> {
+    await this._setAdminRole(userId, role);
   }
 
   async listAdmins(): Promise<{ id: number; name?: string; role: AdminRole }[]> {
@@ -188,7 +210,7 @@ export class GlobalStoreDO extends DurableObject<Env> {
     const pmUsers = await this.getMap<PmUserRecord>('pmUsers');
     const out: { id: number; name?: string; role: AdminRole }[] = [];
     for (const id of admins) {
-      const role = (await this.getAdminRole(id)) || 'admin';
+      const role = (await this._getAdminRole(id)) || 'admin';
       out.push({
         id,
         role,
@@ -203,38 +225,34 @@ export class GlobalStoreDO extends DurableObject<Env> {
   async grantAdmin(userId: number, role: AdminRole = 'admin'): Promise<boolean> {
     const revoked = (await this.ctx.storage.get<number[]>('revokedAdmins')) || [];
     await this.ctx.storage.put('revokedAdmins', revoked.filter((id) => id !== userId));
-    const admins = await this.getAdminList();
-    if (admins.includes(userId)) {
-      await this.setAdminRole(userId, role);
-      return false;
-    }
-    admins.push(userId);
+    let admins = (await this.ctx.storage.get<number[]>('admins')) || this.parseAdminIds(this.env.ADMIN_IDS);
+    const envIds = this.parseAdminIds(this.env.ADMIN_IDS);
+    admins = [...new Set([...admins, ...envIds])];
+    const added = !admins.includes(userId);
+    if (added) admins.push(userId);
     await this.ctx.storage.put('admins', admins);
-    await this.setAdminRole(userId, role);
-    return true;
+    await this._setAdminRole(userId, role);
+    return added;
   }
 
   async revokeAdmin(userId: number): Promise<boolean> {
     const admins = await this.getAdminList();
     if (!admins.includes(userId)) return false;
     // Влд не может снять влд: статус владельца защищён от снятия через бота
-    if ((await this.getAdminRole(userId)) === 'owner') return false;
+    if ((await this._getAdminRole(userId)) === 'owner') return false;
     const revoked = (await this.ctx.storage.get<number[]>('revokedAdmins')) || [];
-    await this.ctx.storage.put('revokedAdmins', [...revoked, userId]);
-    await this.ctx.storage.put(
-      'admins',
-      admins.filter((id) => id !== userId)
-    );
+    await this.ctx.storage.put('revokedAdmins', [...new Set([...revoked, userId])]);
+    await this.ctx.storage.put('admins', admins.filter((id) => id !== userId));
     const roles = await this.getMap<AdminRole>('adminRoles');
     delete roles[String(userId)];
     await this.ctx.storage.put('adminRoles', roles);
-    await this.setAdminSession(userId, {});
+    await this._setAdminSession(userId, {});
     return true;
   }
 
   async logoutAdmin(userId: number): Promise<void> {
     // Права больше не привязаны к «сессии»: просто закрываем терминал
-    await this.setAdminSession(userId, {});
+    await this._setAdminSession(userId, {});
   }
 
   async getAdminSession(userId: number): Promise<AdminSession> {
@@ -242,20 +260,28 @@ export class GlobalStoreDO extends DurableObject<Env> {
     return sessions[String(userId)] || {};
   }
 
-  async setAdminSession(userId: number, session: AdminSession): Promise<void> {
+  private async _setAdminSession(userId: number, session: AdminSession): Promise<void> {
     const sessions = await this.getMap<AdminSession>('adminSessions');
     sessions[String(userId)] = session;
     await this.ctx.storage.put('adminSessions', sessions);
   }
 
+  async setAdminSession(userId: number, session: AdminSession): Promise<void> {
+    await this._setAdminSession(userId, session);
+  }
+
   // --- Запись ролей: статусы персонажей (админ-функция) ---
   /** Кастомные персонажи, добавленные админами через панель */
-  async getCustomChars(): Promise<CharacterInfo[]> {
+  private async _getCustomChars(): Promise<CharacterInfo[]> {
     return (await this.ctx.storage.get<CharacterInfo[]>('customChars')) || [];
   }
 
+  async getCustomChars(): Promise<CharacterInfo[]> {
+    return this._getCustomChars();
+  }
+
   async addCustomChar(name: string, emoji = '🎭'): Promise<CharacterInfo> {
-    const list = await this.getCustomChars();
+    const list = await this._getCustomChars();
     const ch: CharacterInfo = {
       id: `custom_${Date.now().toString(36)}`,
       name: name.slice(0, 32),
@@ -268,17 +294,21 @@ export class GlobalStoreDO extends DurableObject<Env> {
   }
 
   /** Все записи ролей: статусы персонажей (стартовые — из DEFAULT_CLAIMS) */
-  async getClaims(): Promise<Record<string, RoleBooking>> {
+  private async _getClaims(): Promise<Record<string, RoleBooking>> {
     const saved =
       (await this.ctx.storage.get<Record<string, RoleBooking>>('claims')) || {};
     const out: Record<string, RoleBooking> = {};
     for (const c of CHARACTERS) {
       out[c.id] = saved[c.id] || { status: DEFAULT_CLAIMS[c.id] || 'free', updatedAt: 0 };
     }
-    for (const c of await this.getCustomChars()) {
+    for (const c of await this._getCustomChars()) {
       out[c.id] = saved[c.id] || { status: 'free', updatedAt: 0 };
     }
     return out;
+  }
+
+  async getClaims(): Promise<Record<string, RoleBooking>> {
+    return this._getClaims();
   }
 
   async setClaim(charId: string, patch: Partial<RoleBooking>): Promise<RoleBooking> {
@@ -296,6 +326,55 @@ export class GlobalStoreDO extends DurableObject<Env> {
     return next;
   }
 
+  private async _getClaimOwner(
+    charId: string,
+    excludeUserId?: number
+  ): Promise<{ userId?: number; name: string; status: RoleBookingStatus } | undefined> {
+    const rec = (await this._getClaims())[charId];
+    if (rec && rec.status !== 'free') {
+      let holderId = rec.holderId;
+      // «Записан» может быть указан по @username — находим реальный Telegram ID
+      if (!holderId && rec.holder) {
+        const clean = rec.holder.trim().toLowerCase().replace(/^@/, '');
+        if (clean) {
+          const pmUsers = await this.getMap<PmUserRecord>('pmUsers');
+          const found = Object.values(pmUsers).find(
+            (u) =>
+              String(u.id) === clean ||
+              u.username?.toLowerCase().replace(/^@/, '') === clean
+          );
+          if (found) holderId = found.id;
+        }
+      }
+      if (holderId && holderId === excludeUserId) return undefined;
+      if (holderId || rec.holder) {
+        return {
+          userId: holderId,
+          name: rec.holder || (holderId ? `id${holderId}` : 'админ-состав'),
+          status: rec.status,
+        };
+      }
+    }
+    // Ручной статус без указания владельца: если роль выбрал игрок через /char,
+    // уведомление о попытке занять её должно уйти именно ему
+    const map = await this.getMap<PmUserRecord>('pmUsers');
+    for (const p of Object.values(map)) {
+      if (p.favoriteCharId === charId && p.id !== excludeUserId) {
+        return {
+          userId: p.id,
+          name: p.username ? `@${p.username}` : p.firstName || `id${p.id}`,
+          status: rec && rec.status !== 'free' ? rec.status : 'taken',
+        };
+      }
+    }
+    // 💍/🌚/🪡 выставлены в «Записи ролей» без конкретного владельца:
+    // роль всё равно занята — занять её нельзя, но и писать некому
+    if (rec && rec.status !== 'free') {
+      return { userId: undefined, name: 'админ-состав', status: rec.status };
+    }
+    return undefined;
+  }
+
   /**
    * Кто занял персонажа: учитываем и ручной статус «Записи ролей» (💍/🌚/🪡),
    * и выбор игроков через /char. Ручной статус приоритетнее.
@@ -304,26 +383,118 @@ export class GlobalStoreDO extends DurableObject<Env> {
     charId: string,
     excludeUserId?: number
   ): Promise<{ userId?: number; name: string; status: RoleBookingStatus } | undefined> {
-    const rec = (await this.getClaims())[charId];
-    if (rec && rec.status !== 'free') {
-      if (rec.holderId && rec.holderId === excludeUserId) return undefined;
-      return {
-        userId: rec.holderId,
-        name: rec.holder || (rec.holderId ? `id${rec.holderId}` : 'админ-состав'),
-        status: rec.status,
-      };
-    }
-    const map = await this.getMap<PmUserRecord>('pmUsers');
-    for (const p of Object.values(map)) {
-      if (p.favoriteCharId === charId && p.id !== excludeUserId) {
-        return {
-          userId: p.id,
-          name: p.username ? `@${p.username}` : p.firstName || `id${p.id}`,
-          status: 'taken',
-        };
+    return this._getClaimOwner(charId, excludeUserId);
+  }
+
+  /** Пишет всем админам в ЛС, возвращает число доставленных сообщений (внутренний вызов) */
+  private async _notifyAdmins(text: string, buttons?: { text: string; callback_data: string }[][]): Promise<number> {
+    const admins = await this.getAdminList();
+    let delivered = 0;
+    for (const id of admins) {
+      try {
+        const sent = await sendMsg(this.env.BOT_TOKEN, id, text, buttons);
+        if (sent) delivered += 1;
+      } catch (err) {
+        console.error('Admin notify error:', id, err);
       }
     }
-    return undefined;
+    return delivered;
+  }
+
+  /**
+   * Кто-то попытался выбрать занятого персонажа — пишем в ЛС тому, кто его занял
+   * ('owner'), а если бронь без владельца — зовём админ-состав ('admins').
+   * Антиспам: не чаще одного уведомления на пару (персонаж, претендент) за 2 минуты.
+   */
+  async notifyClaimAttempt(
+    charId: string,
+    requester: TgUser
+  ): Promise<'owner+admins' | 'owner' | 'admins' | 'none'> {
+    const key = `${charId}:${requester.id}`;
+    const now = Date.now();
+    const notices = await this.getMap<number>('claimNotices');
+    if (notices[key] && now - notices[key] < CLAIM_NOTICE_COOLDOWN_MS) return 'none';
+
+    const owner = await this._getClaimOwner(charId, requester.id);
+    const ch = getChar(charId, await this._getCustomChars());
+    const who = requester.username ? `@${esc(requester.username)}` : esc(requester.first_name);
+    const mark = owner ? CLAIM_MARKS[owner.status] || '💍' : '';
+
+    notices[key] = now;
+    for (const k of Object.keys(notices)) {
+      if (now - notices[k] > 86_400_000) delete notices[k];
+    }
+    await this.ctx.storage.put('claimNotices', notices);
+
+    // Бронь за конкретным игроком
+    if (owner?.userId) {
+      const text =
+        `⚠️ <b>Вашу роль хотят занять!</b>\n` +
+        `${ch.emoji} <b>${esc(ch.name)}</b> — ${who} нажал на этого персонажа через /char, но роль уже занята вами.\n\n` +
+        `Если это не вы — освободите роль одной кнопкой ниже, выберите другого персонажа в /char ` +
+        `или снимите статус в «🎭 Запись ролей» админ-панели.`;
+      const sent = await sendMsg(this.env.BOT_TOKEN, owner.userId, text, [
+        [{ text: '↩️ Освободить роль', callback_data: `unclaim:${charId}` }],
+        [{ text: '🎭 Выбрать другого', callback_data: 'charsec:0:canon:0' }],
+      ]);
+      // Админ-состав тоже в курсе: владельцу и админу (см. запрос владельца бота)
+      const admins = await this._notifyAdmins(
+        `🎭 <b>Попытку занять роль уже разбирают</b>\n` +
+          `${ch.emoji} <b>${esc(ch.name)}</b> ${mark} — ${who} нажал в /char.\n` +
+          `Владелец роли: ${esc(owner.name)}${sent ? ' — уведомление ему доставлено.' : ' — доставить в ЛС не удалось, проверьте /diag.'}\n` +
+          `<i>Если владелец не тот, кого вы назначали — снимите бронь в «🎭 Запись ролей».</i>`,
+        [[{ text: '🎭 Запись ролей', callback_data: 'adm:claims' }]]
+      );
+      if (sent) return admins > 0 ? 'owner+admins' : 'owner';
+      // Игрок заблокировал бота или не начинал диалог — остаётся сигнал админ-составу
+      return admins > 0 ? 'admins' : 'none';
+    }
+
+    // Бронь без владельца (💍/🌚/🪡 выставлены вручную) — сигнал админ-составу
+    if (owner) {
+      const delivered = await this._notifyAdmins(
+        `🎭 <b>Просят роль</b> ${mark}\n` +
+          `${ch.emoji} <b>${esc(ch.name)}</b> — ${who} нажал на занятого персонажа в /char.\n` +
+          (owner.name && owner.name !== 'админ-состав' ? `Владелец брони: ${esc(owner.name)}\n` : '') +
+          `Бронь без владельца: назначьте владельца (👤) или снимите статус — «🎭 Запись ролей» → ${esc(ch.name)}.`,
+        [[{ text: '🎭 Запись ролей', callback_data: 'adm:claims' }]]
+      );
+      return delivered > 0 ? 'admins' : 'none';
+    }
+
+    return 'none';
+  }
+
+  /**
+   * Освобождает роль: снимает выбор игрока и ручную бронь, если она за ним.
+   * 'released' — роль свободна, 'admin-locked' — осталась за админ-составом,
+   * 'not-yours' — освобождать было нечего.
+   */
+  async releaseChar(userId: number, charId: string): Promise<'released' | 'admin-locked' | 'not-yours'> {
+    let cleared = false;
+
+    const users = await this.getMap<PmUserRecord>('pmUsers');
+    const rec = users[String(userId)];
+    if (rec?.favoriteCharId === charId) {
+      delete rec.favoriteCharId;
+      users[String(userId)] = rec;
+      await this.ctx.storage.put('pmUsers', users);
+      cleared = true;
+    }
+
+    const claims = await this._getClaims();
+    const claim = claims[charId];
+    if (claim && claim.status !== 'free') {
+      if (claim.holderId === userId) {
+        claims[charId] = { status: 'free', updatedAt: Date.now() };
+        await this.ctx.storage.put('claims', claims);
+        return 'released';
+      }
+      // Бронь за админ-составом / другим игроком — снять её может только админ
+      return cleared ? 'admin-locked' : 'not-yours';
+    }
+
+    return cleared ? 'released' : 'not-yours';
   }
 
   // --- Активность участников (для «Чистки») ---
@@ -363,7 +534,7 @@ export class GlobalStoreDO extends DurableObject<Env> {
   }
 
   // --- Chats & Settings ---
-  async registerChat(chatId: number, title: string): Promise<ChatRecord> {
+  private async _registerChat(chatId: number, title: string): Promise<ChatRecord> {
     const chats = await this.getMap<ChatRecord>('chats');
     const key = String(chatId);
     const existing = chats[key];
@@ -373,7 +544,7 @@ export class GlobalStoreDO extends DurableObject<Env> {
           chatId,
           title: title || `Chat ${chatId}`,
           // При включённом вайтлисте новый чат ждёт одобрения
-          approved: !(await this.getWhitelistOnly()),
+          approved: !(await this._getWhitelistOnly()),
           settings: { ...DEFAULT_SETTINGS },
           gamesPlayed: 0,
           lastActive: Date.now(),
@@ -383,18 +554,26 @@ export class GlobalStoreDO extends DurableObject<Env> {
     return record;
   }
 
+  async registerChat(chatId: number, title: string): Promise<ChatRecord> {
+    return this._registerChat(chatId, title);
+  }
+
   async listChats(): Promise<ChatRecord[]> {
     const chats = await this.getMap<ChatRecord>('chats');
     return Object.values(chats).sort((a, b) => b.lastActive - a.lastActive);
   }
 
-  async getChat(chatId: number): Promise<ChatRecord | null> {
+  private async _getChat(chatId: number): Promise<ChatRecord | null> {
     const chats = await this.getMap<ChatRecord>('chats');
     return chats[String(chatId)] || null;
   }
 
+  async getChat(chatId: number): Promise<ChatRecord | null> {
+    return this._getChat(chatId);
+  }
+
   async getChatSettings(chatId: number): Promise<ChatSettings> {
-    const chat = await this.getChat(chatId);
+    const chat = await this._getChat(chatId);
     return chat ? { ...DEFAULT_SETTINGS, ...chat.settings } : { ...DEFAULT_SETTINGS };
   }
 
@@ -402,8 +581,7 @@ export class GlobalStoreDO extends DurableObject<Env> {
     const chats = await this.getMap<ChatRecord>('chats');
     const key = String(chatId);
     if (!chats[key]) {
-      await this.registerChat(chatId, `Chat ${chatId}`);
-      return this.updateChatSettings(chatId, patch);
+      chats[key] = await this._registerChat(chatId, `Chat ${chatId}`);
     }
     chats[key].settings = { ...DEFAULT_SETTINGS, ...chats[key].settings, ...patch };
     await this.ctx.storage.put('chats', chats);
@@ -419,8 +597,12 @@ export class GlobalStoreDO extends DurableObject<Env> {
     return rec.approved;
   }
 
-  async getWhitelistOnly(): Promise<boolean> {
+  private async _getWhitelistOnly(): Promise<boolean> {
     return Boolean(await this.ctx.storage.get<boolean>('whitelistOnly'));
+  }
+
+  async getWhitelistOnly(): Promise<boolean> {
+    return this._getWhitelistOnly();
   }
 
   async setWhitelistOnly(val: boolean): Promise<void> {
@@ -428,9 +610,8 @@ export class GlobalStoreDO extends DurableObject<Env> {
   }
 
   async isChatAllowed(chatId: number): Promise<boolean> {
-    const wl = await this.getWhitelistOnly();
-    if (!wl) return true;
-    const chat = await this.getChat(chatId);
+    if (!(await this._getWhitelistOnly())) return true;
+    const chat = await this._getChat(chatId);
     return Boolean(chat?.approved);
   }
 
@@ -445,7 +626,7 @@ export class GlobalStoreDO extends DurableObject<Env> {
   }
 
   async isChatDisabled(chatId: number): Promise<boolean> {
-    const chat = await this.getChat(chatId);
+    const chat = await this._getChat(chatId);
     return Boolean(chat?.disabled);
   }
 
@@ -510,7 +691,7 @@ export class GlobalStoreDO extends DurableObject<Env> {
     await this.ctx.storage.put('autoDeletes', list);
 
     const current = await this.ctx.storage.getAlarm();
-    const next = Math.min(...list.map((d) => d.deleteAt));
+    const next = list.reduce((min, d) => Math.min(min, d.deleteAt), Infinity);
     if (current === null || next < current) {
       await this.ctx.storage.setAlarm(next);
     }
@@ -532,7 +713,7 @@ export class GlobalStoreDO extends DurableObject<Env> {
       // Перечитываем: пока удаляли, могли добавиться новые записи
       const left = (await this.ctx.storage.get<AutoDeleteEntry[]>('autoDeletes')) || [];
       if (left.length > 0) {
-        await this.ctx.storage.setAlarm(Math.min(...left.map((d) => d.deleteAt)));
+        await this.ctx.storage.setAlarm(left.reduce((min, d) => Math.min(min, d.deleteAt), Infinity));
       }
     } catch (err) {
       console.error('AutoDelete alarm error:', err);
