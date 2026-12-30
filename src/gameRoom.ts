@@ -1,5 +1,5 @@
 import { DurableObject } from 'cloudflare:workers';
-import { Env, GameState, Player, RoleId } from './types';
+import { CharacterInfo, Env, GameState, Player, RoleId } from './types';
 import {
   CHARACTERS,
   DEFAULT_SETTINGS,
@@ -8,6 +8,8 @@ import {
   NIGHT_DEATH_SCENES,
   ROLES,
   SECTIONS,
+  CLAIM_MARKS,
+  findChar,
   getChar,
   randomItem,
 } from './yttdData';
@@ -32,6 +34,9 @@ function shuffle<T>(arr: T[]): T[] {
 }
 
 export class GameRoomDO extends DurableObject<Env> {
+  /** Кэш кастомных персонажей, добавленных админами */
+  private customChars: CharacterInfo[] | null = null;
+
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
   }
@@ -40,7 +45,14 @@ export class GameRoomDO extends DurableObject<Env> {
     return this.env.GLOBAL_STORE.get(this.env.GLOBAL_STORE.idFromName('global'));
   }
 
+  private getCharInfo(charId?: string) {
+    return getChar(charId, this.customChars || []);
+  }
+
   private async getState(): Promise<GameState | null> {
+    if (this.customChars === null) {
+      this.customChars = await this.getGlobal().getCustomChars().catch(() => []);
+    }
     return (await this.ctx.storage.get<GameState>('state')) || null;
   }
 
@@ -89,13 +101,16 @@ export class GameRoomDO extends DurableObject<Env> {
 
   private pickFreeChar(state: GameState, preferredId?: string): string {
     const used = new Set(this.allPlayers(state).map((p) => p.charId));
-    if (preferredId && !used.has(preferredId)) return preferredId;
-    const free = CHARACTERS.filter((c) => !used.has(c.id));
-    return free.length > 0 ? randomItem(free).id : randomItem(CHARACTERS).id;
+    const pool = [...CHARACTERS, ...(this.customChars || [])];
+    if (preferredId && pool.some((c) => c.id === preferredId) && !used.has(preferredId)) {
+      return preferredId;
+    }
+    const free = pool.filter((c) => !used.has(c.id));
+    return free.length > 0 ? randomItem(free).id : randomItem(pool).id;
   }
 
   private formatPlayerLabel(p: Player, withLink = true): string {
-    const ch = getChar(p.charId);
+    const ch = this.getCharInfo(p.charId);
     const namePart = withLink ? userLink(p.id, p.name) : esc(p.name);
     return `${ch.emoji} <b>${ch.name}</b> · ${namePart}`;
   }
@@ -240,7 +255,7 @@ export class GameRoomDO extends DurableObject<Env> {
     await this.saveState(state);
 
     await this.refreshLobbyMessage(state);
-    const ch = getChar(state.players[String(user.id)].charId);
+    const ch = this.getCharInfo(state.players[String(user.id)].charId);
     return (
       `🩸 Вы вошли в Основную Игру чата <b>${esc(state.chatTitle)}</b>!\n` +
       `Ваш персонаж: ${ch.emoji} <b>${ch.name}</b>\n\n` +
@@ -412,8 +427,10 @@ export class GameRoomDO extends DurableObject<Env> {
       state.votes[String(user.id)] = target;
       await this.saveState(state);
 
-      const targetLabel =
-        target === 'skip' ? 'Воздержаться' : getChar(state.players[target].charId).name;
+      const targetPlayer = target === 'skip' ? undefined : state.players[target];
+      const targetLabel = target === 'skip' || !targetPlayer
+        ? 'Воздержаться'
+        : this.getCharInfo(targetPlayer.charId).name;
       await answerCb(this.env.BOT_TOKEN, cbId, `Выбор принят: ${targetLabel}`);
 
       const aliveCount = this.alivePlayers(state).length;
@@ -439,27 +456,31 @@ export class GameRoomDO extends DurableObject<Env> {
     messageId?: number
   ): Promise<void> {
     const global = this.getGlobal();
+    // Обновляем кастомных персонажей на случай добавления их админом
+    this.customChars = await global.getCustomChars().catch(() => []);
     const current = SECTIONS[section] ? section : 'canon';
-    const list = CHARACTERS.filter((c) => c.section === current);
+    const all = [...CHARACTERS, ...this.customChars];
+    const list = all.filter((c) => c.section === current);
 
     const PER_PAGE = 8;
     const totalPages = Math.max(1, Math.ceil(list.length / PER_PAGE));
     const safePage = Math.max(0, Math.min(page, totalPages - 1));
     const slice = list.slice(safePage * PER_PAGE, safePage * PER_PAGE + PER_PAGE);
+    const cid = chatId || 0;
 
     const buttons: InlineButton[][] = [];
 
     // Кнопки разделов
     buttons.push([
-      { text: (current === 'canon' ? '• ' : '') + '🩸 Канон', callback_data: `charsec:${chatId || 0}:canon:0` },
-      { text: (current === 'asunaro' ? '• ' : '') + '🔪 ASUNARO', callback_data: `charsec:${chatId || 0}:asunaro:0` },
+      { text: (current === 'canon' ? '• ' : '') + '🩸 Канон', callback_data: `charsec:${cid}:canon:0` },
+      { text: (current === 'asunaro' ? '• ' : '') + '🔪 ASUNARO', callback_data: `charsec:${cid}:asunaro:0` },
     ]);
     buttons.push([
-      { text: (current === 'extra' ? '• ' : '') + '✨ Доп.', callback_data: `charsec:${chatId || 0}:extra:0` },
-      { text: (current === 'meme' ? '• ' : '') + '🎭 Мемы', callback_data: `charsec:${chatId || 0}:meme:0` },
+      { text: (current === 'extra' ? '• ' : '') + '✨ Доп.', callback_data: `charsec:${cid}:extra:0` },
+      { text: (current === 'meme' ? '• ' : '') + '🎭 Мемы', callback_data: `charsec:${cid}:meme:0` },
     ]);
 
-    // Персонажи (⛔ — занят: статус «Записи ролей» 💍/🌚/🪡 или выбор другого игрока; ✅ — свой выбор)
+    // Индикатор рядом с каждой ролью: Свободно — без метки, 💍 Занято, 🌚 Забронирован, 🪡 Админ
     const owners = await global.getCharOwners();
     const takenBy = new Map<string, number>();
     for (const o of owners) takenBy.set(o.charId, o.userId);
@@ -467,37 +488,48 @@ export class GameRoomDO extends DurableObject<Env> {
     for (const [id, rec] of Object.entries(claims)) {
       if (rec.status !== 'free' && !takenBy.has(id)) takenBy.set(id, -1);
     }
+    const labelFor = (ch: CharacterInfo): string => {
+      const holderId = takenBy.get(ch.id);
+      const rec = claims[ch.id];
+      let mark = '';
+      if (holderId === userId) mark = ' ✅';
+      else if (rec && rec.status !== 'free') mark = ` ${CLAIM_MARKS[rec.status]}`;
+      else if (holderId !== undefined) mark = ' 💍';
+      const label = `${ch.emoji} ${ch.name}${mark}`;
+      return label.length > 60 ? label.slice(0, 59) + '…' : label;
+    };
+
     for (let i = 0; i < slice.length; i += 2) {
-      const row: InlineButton[] = [];
-      for (const ch of slice.slice(i, i + 2)) {
-        const holderId = takenBy.get(ch.id);
-        const mark = holderId === userId ? '✅ ' : holderId ? '⛔ ' : '';
-        row.push({
-          text: `${mark}${ch.emoji} ${ch.name}`,
-          callback_data: `setchar:${chatId || 0}:${ch.id}`,
-        });
-      }
-      buttons.push(row);
+      buttons.push(
+        slice.slice(i, i + 2).map((ch) => ({
+          text: labelFor(ch),
+          callback_data: `setchar:${cid}:${ch.id}`,
+        }))
+      );
     }
 
-    // Навигация по страницам
+    // Навигация по страницам + простая кнопка «Назад»
+    const nav: InlineButton[] = [];
     if (totalPages > 1) {
-      const nav: InlineButton[] = [];
       if (safePage > 0) {
-        nav.push({ text: '⬅️', callback_data: `charsec:${chatId || 0}:${current}:${safePage - 1}` });
+        nav.push({ text: '⬅️', callback_data: `charsec:${cid}:${current}:${safePage - 1}` });
       }
       nav.push({ text: `${safePage + 1}/${totalPages}`, callback_data: 'noop' });
       if (safePage < totalPages - 1) {
-        nav.push({ text: '➡️', callback_data: `charsec:${chatId || 0}:${current}:${safePage + 1}` });
+        nav.push({ text: '➡️', callback_data: `charsec:${cid}:${current}:${safePage + 1}` });
       }
-      buttons.push(nav);
+    }
+    buttons.push(nav);
+    if (current !== 'canon' || safePage !== 0) {
+      buttons.push([{ text: '⬅️ Назад', callback_data: `charsec:${cid}:canon:0` }]);
     }
 
     const text =
       `🎭 <b>Выбор персонажа</b>\n` +
       `${SECTIONS[current].emoji} <b>${SECTIONS[current].title}</b> · стр. ${safePage + 1}/${totalPages}\n\n` +
-      `Нажми на персонажа — выбор запомнится для будущих игр.\n` +
-      `⛔ — занят (статус в «Записи ролей» или выбор другого игрока), ✅ — твой текущий выбор:`;
+      `Свободно — без метки · 💍 Занято · 🌚 Забронирован · 🪡 Админ\n` +
+      `✅ — твой выбор.\nНажми на роль — выбор запомнится для будущих игр.\n` +
+      `<i>Если нажать на занятую роль, тому, кто её занял, придёт уведомление в ЛС.</i>`;
 
     // Редактируем прежнюю карточку, если она есть (Telegram не даёт править очень
     // старые сообщения — тогда отправляем новую и запоминаем её id)
@@ -512,10 +544,10 @@ export class GameRoomDO extends DurableObject<Env> {
       if (sent) await global.setCharPickMsgId(userId, sent.message_id);
     }
   }
-  
+
   async setPlayerCharInLobby(userId: number, charId: string): Promise<string> {
     const state = await this.getState();
-    const ch = getChar(charId);
+    const ch = this.getCharInfo(charId);
     if (!state || state.phase !== 'lobby' || !state.players[String(userId)]) {
       return `✅ Любимый персонаж обновлён: ${ch.emoji} <b>${ch.name}</b>`;
     }
@@ -568,8 +600,7 @@ export class GameRoomDO extends DurableObject<Env> {
     const state = await this.getState();
     if (!state || state.phase === 'idle' || state.phase === 'finished') return false;
     if (state.phase === 'lobby') {
-      await this.startGame(state);
-      return true;
+      return this.startGame(state);
     }
     if (state.phase === 'night') {
       await this.resolveNight(state);
@@ -654,10 +685,10 @@ export class GameRoomDO extends DurableObject<Env> {
     const executors = all.filter((p) => p.role === 'executor');
 
     // Отправка секретных карт в ЛС
-    await Promise.allSettled(
+    const cardResults = await Promise.allSettled(
       all.map(async (p) => {
         const meta = ROLES[p.role!];
-        const ch = getChar(p.charId);
+        const ch = this.getCharInfo(p.charId);
         let extra = '';
 
         if (p.role === 'sage' && keymaster) {
@@ -682,6 +713,16 @@ export class GameRoomDO extends DurableObject<Env> {
         await sendMsg(this.env.BOT_TOKEN, p.id, cardMsg);
       })
     );
+
+    const failedCards = all.filter((_, i) => cardResults[i]?.status === 'rejected');
+    if (failedCards.length > 0) {
+      await sendMsg(
+        this.env.BOT_TOKEN,
+        state.chatId,
+        `⚠️ Не удалось отправить карты в ЛС: ${failedCards.map((p) => esc(p.name)).join(', ')}. ` +
+          `Попросите их написать боту /start в ЛС.`
+      );
+    }
 
     const fm = FLOOR_MASTERS[state.settings.floorMaster];
     const roster = all.map((p, i) => `${i + 1}. ${this.formatPlayerLabel(p)}`).join('\n');
@@ -754,7 +795,7 @@ export class GameRoomDO extends DurableObject<Env> {
   ): InlineButton[][] {
     const targets = this.alivePlayers(state).filter(filterFn);
     const rows: InlineButton[][] = targets.map((t) => {
-      const ch = getChar(t.charId);
+      const ch = this.getCharInfo(t.charId);
       return [
         {
           text: `${ch.emoji} ${ch.name} (${t.name})`,
@@ -765,60 +806,80 @@ export class GameRoomDO extends DurableObject<Env> {
     if (withSkip) {
       rows.push([{ text: '⏭ Пропустить ночь', callback_data: `n:${state.chatId}:${actionCode}:skip` }]);
     }
+    // Простая кнопка «Назад»: возвращает карточку к выбору действия
+    rows.push([{ text: '⬅️ Назад', callback_data: `n:${state.chatId}:back:${actionCode}` }]);
     return rows;
   }
 
+  /** Карточка ночного выбора для игрока: текст + кнопки (null — действие уже сделано) */
+  private nightPrompt(
+    state: GameState,
+    p: Player
+  ): { text: string; buttons: InlineButton[][] } | null {
+    if (p.role === 'executor') {
+      return {
+        text: `🔪 <b>Ночь ${state.dayNumber} · Выбор ASUNARO</b>\nКого вы устраните этой ночью?`,
+        buttons: this.buildTargetButtons(state, 'k', (t) => t.role !== 'executor'),
+      };
+    }
+    if (p.role === 'sage' && !state.nightActions.sageDone) {
+      return {
+        text: `🔮 <b>Ночь ${state.dayNumber} · Проверка Мудреца</b>\nЧьё досье проверить этой ночью?`,
+        buttons: this.buildTargetButtons(state, 'c', (t) => t.id !== p.id),
+      };
+    }
+    if (p.role === 'guardian' && !state.nightActions.guardianDone) {
+      const last = state.nightActions.guardianLastTarget;
+      return {
+        text: `🛡 <b>Ночь ${state.dayNumber} · Защита</b>\nКого прикрыть от ночной ловушки?`,
+        buttons: this.buildTargetButtons(state, 'p', (t) => String(t.id) !== last),
+      };
+    }
+    if (p.role === 'keymaster' && !state.nightActions.keymasterDone) {
+      return {
+        text: `🗝 <b>Ночь ${state.dayNumber} · Интуиция Ключника</b>\nПросканировать коридор на опасность?`,
+        buttons: [
+          [{ text: '📡 Просканировать коридор', callback_data: `n:${state.chatId}:s:scan` }],
+          [{ text: '⏭ Пропустить', callback_data: `n:${state.chatId}:s:skip` }],
+          [{ text: '⬅️ Назад', callback_data: `n:${state.chatId}:back:s` }],
+        ],
+      };
+    }
+    if (p.role === 'sacrifice' && !state.nightActions.sacrificeFavPicked) {
+      return {
+        text:
+          `🩸 <b>Выбор Фаворита Жертвы</b>\n` +
+          `Если вас казнят на голосовании, этот человек выживет и победит вместе с вами:`,
+        buttons: this.buildTargetButtons(state, 'f', (t) => t.id !== p.id, false),
+      };
+    }
+    return null;
+  }
+
+  private async sendRolePrompt(state: GameState, p: Player): Promise<void> {
+    const prompt = this.nightPrompt(state, p);
+    if (!prompt) return;
+    await sendMsg(this.env.BOT_TOKEN, p.id, prompt.text, prompt.buttons);
+  }
+
   private async sendExecutorPrompt(state: GameState, p: Player): Promise<void> {
-    const buttons = this.buildTargetButtons(state, 'k', (t) => t.role !== 'executor');
-    await sendMsg(
-      this.env.BOT_TOKEN,
-      p.id,
-      `🔪 <b>Ночь ${state.dayNumber} · Выбор ASUNARO</b>\nКого вы устраните этой ночью?`,
-      buttons
-    );
+    await this.sendRolePrompt(state, p);
   }
 
   private async sendSagePrompt(state: GameState, p: Player): Promise<void> {
-    const buttons = this.buildTargetButtons(state, 'c', (t) => t.id !== p.id);
-    await sendMsg(
-      this.env.BOT_TOKEN,
-      p.id,
-      `🔮 <b>Ночь ${state.dayNumber} · Проверка Мудреца</b>\nЧьё досье проверить этой ночью?`,
-      buttons
-    );
+    await this.sendRolePrompt(state, p);
   }
 
   private async sendGuardianPrompt(state: GameState, p: Player): Promise<void> {
-    const last = state.nightActions.guardianLastTarget;
-    const buttons = this.buildTargetButtons(state, 'p', (t) => String(t.id) !== last);
-    await sendMsg(
-      this.env.BOT_TOKEN,
-      p.id,
-      `🛡 <b>Ночь ${state.dayNumber} · Защита</b>\nКого прикрыть от ночной ловушки?`,
-      buttons
-    );
+    await this.sendRolePrompt(state, p);
   }
 
   private async sendKeymasterPrompt(state: GameState, p: Player): Promise<void> {
-    await sendMsg(
-      this.env.BOT_TOKEN,
-      p.id,
-      `🗝 <b>Ночь ${state.dayNumber} · Интуиция Ключника</b>\nПросканировать коридор на опасность?`,
-      [
-        [{ text: '📡 Просканировать коридор', callback_data: `n:${state.chatId}:s:scan` }],
-        [{ text: '⏭ Пропустить', callback_data: `n:${state.chatId}:s:skip` }],
-      ]
-    );
+    await this.sendRolePrompt(state, p);
   }
 
   private async sendSacrificeFavPrompt(state: GameState, p: Player): Promise<void> {
-    const buttons = this.buildTargetButtons(state, 'f', (t) => t.id !== p.id, false);
-    await sendMsg(
-      this.env.BOT_TOKEN,
-      p.id,
-      `🩸 <b>Выбор Фаворита Жертвы</b>\nЕсли вас казнят на голосовании, этот человек выживет и победит вместе с вами:`,
-      buttons
-    );
+    await this.sendRolePrompt(state, p);
   }
 
   async handleNightPmAction(
@@ -837,6 +898,22 @@ export class GameRoomDO extends DurableObject<Env> {
     const player = state.players[String(userId)];
     if (!player || !player.alive) {
       await answerCb(this.env.BOT_TOKEN, cbId, 'Вы не можете действовать.', true);
+      return;
+    }
+
+    // «⬅️ Назад»: вернуть карточку к выбору действия
+    if (act === 'back') {
+      const prompt = this.nightPrompt(state, player);
+      if (!prompt) {
+        await answerCb(this.env.BOT_TOKEN, cbId, 'Выбор уже сделан.', true);
+        return;
+      }
+      await answerCb(this.env.BOT_TOKEN, cbId);
+      if (msgId) {
+        await editMsg(this.env.BOT_TOKEN, userId, msgId, prompt.text, prompt.buttons);
+      } else {
+        await sendMsg(this.env.BOT_TOKEN, userId, prompt.text, prompt.buttons);
+      }
       return;
     }
 
@@ -866,6 +943,14 @@ export class GameRoomDO extends DurableObject<Env> {
     if (state.phase !== 'night') {
       await answerCb(this.env.BOT_TOKEN, cbId, 'Ночь уже закончилась!', true);
       return;
+    }
+
+    if (target !== 'skip' && target !== 'scan') {
+      const t = state.players[target];
+      if (!t || !t.alive) {
+        await answerCb(this.env.BOT_TOKEN, cbId, 'Эта цель сейчас недоступна.', true);
+        return;
+      }
     }
 
     let summary = 'Выбор принят.';
@@ -997,7 +1082,7 @@ export class GameRoomDO extends DurableObject<Env> {
       dead.length > 0
         ? `\n\n🪦 <b>Выбывшие:</b>\n` +
           dead
-            .map((p) => `• <s>${esc(getChar(p.charId).name)} (${esc(p.name)})</s> — ${ROLES[p.role!].emoji} ${ROLES[p.role!].name}`)
+            .map((p) => `• <s>${esc(this.getCharInfo(p.charId).name)} (${esc(p.name)})</s> — ${ROLES[p.role!].emoji} ${ROLES[p.role!].name}`)
             .join('\n')
         : '';
 
@@ -1046,13 +1131,14 @@ export class GameRoomDO extends DurableObject<Env> {
         const vp = state.players[voterId];
         if (!vp) continue;
         if (!tally[target]) tally[target] = [];
-        tally[target].push(getChar(vp.charId).emoji + ' ' + esc(vp.name));
+        tally[target].push(this.getCharInfo(vp.charId).emoji + ' ' + esc(vp.name));
       }
       const rows = Object.entries(tally).map(([t, voters]) => {
+        const p = state.players[t];
         const label =
-          t === 'skip'
+          t === 'skip' || !p
             ? '🏳️ Воздержаться'
-            : `${getChar(state.players[t].charId).emoji} ${esc(getChar(state.players[t].charId).name)}`;
+            : `${this.getCharInfo(p.charId).emoji} ${esc(this.getCharInfo(p.charId).name)}`;
         return `• <b>${label}</b> (${voters.length}): ${voters.join(', ')}`;
       });
       statusLines = rows.length > 0 ? `\n\n📊 <b>Бюллетени:</b>\n${rows.join('\n')}` : '';
@@ -1066,7 +1152,7 @@ export class GameRoomDO extends DurableObject<Env> {
       statusLines;
 
     const buttons: InlineButton[][] = alive.map((p) => {
-      const ch = getChar(p.charId);
+      const ch = this.getCharInfo(p.charId);
       return [{ text: `${ch.emoji} ${ch.name} (${p.name})`, callback_data: `vote:${p.id}` }];
     });
     buttons.push([{ text: '🏳️ Воздержаться от казни', callback_data: 'vote:skip' }]);
@@ -1110,7 +1196,9 @@ export class GameRoomDO extends DurableObject<Env> {
     for (const [voterId, target] of Object.entries(state.votes)) {
       const voter = state.players[voterId];
       if (!voter || !voter.alive) continue;
-      const weight = voter.role === 'sacrifice' ? 2 : 1;
+      if (target !== 'skip' && (!state.players[target] || !state.players[target].alive)) continue;
+      // Двойной голос Жертвы учитывается только при выборе казни, не при воздержании
+      const weight = voter.role === 'sacrifice' && target !== 'skip' ? 2 : 1;
       if (weight === 2) sacrificeDoubleUsed = true;
       counts[target] = (counts[target] || 0) + weight;
     }
@@ -1288,7 +1376,7 @@ export class GameRoomDO extends DurableObject<Env> {
       if (winner === 'survivors') won = ROLES[p.role!].team === 'survivors';
       else if (winner === 'asunaro') won = ROLES[p.role!].team === 'asunaro';
       else if (winner === 'sacrifice') won = Boolean(explicitWinnerIds?.includes(p.id));
-      return { userId: p.id, name: p.name, won, keymasterFail };
+      return { userId: p.id, name: p.name, won, keymasterFail: keymasterFail && p.role === 'keymaster' };
     });
 
     await this.getGlobal().recordGameResult(state.chatId, statEntries);

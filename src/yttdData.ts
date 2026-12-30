@@ -1,4 +1,6 @@
-import { ChatSettings, FloorMasterId, RoleBookingStatus, RoleId } from './types';
+import { CharacterInfo, ChatSettings, FloorMasterId, RoleBookingStatus, RoleId } from './types';
+
+export type { CharacterInfo };
 
 export const DEFAULT_SETTINGS: ChatSettings = {
   floorMaster: 'miley',
@@ -11,13 +13,6 @@ export const DEFAULT_SETTINGS: ChatSettings = {
   minPlayers: 4,
   allowEarlyDayVote: true,
 };
-
-export interface CharacterInfo {
-  id: string;
-  name: string;
-  emoji: string;
-  section: 'canon' | 'asunaro' | 'extra' | 'meme';
-}
 
 export const CHARACTERS: CharacterInfo[] = [
   // === Канон (Основные участники) ===
@@ -76,9 +71,26 @@ export const CHARACTERS: CharacterInfo[] = [
   { id: 'pidori', name: 'Пидори', emoji: '🏳️‍🌈', section: 'meme' },
 ];
 
-export function getChar(charId?: string): CharacterInfo {
-  return CHARACTERS.find((c) => c.id === charId) || CHARACTERS[0];
+/** Поиск персонажа среди встроенных и добавленных админами (без подмены на Сару) */
+export function findChar(charId?: string, extra: CharacterInfo[] = []): CharacterInfo | undefined {
+  return (
+    CHARACTERS.find((c) => c.id === charId) ||
+    extra.find((c) => c.id === charId)
+  );
 }
+
+/** безопасный вариант для отображения: если id неизвестен — первый каноничный персонаж */
+export function getChar(charId?: string, extra: CharacterInfo[] = []): CharacterInfo {
+  return findChar(charId, extra) || CHARACTERS[0];
+}
+
+/** Индикатор занятости роли по принятой условности */
+export const CLAIM_MARKS: Record<RoleBookingStatus, string> = {
+  free: '',
+  taken: '💍',
+  reserved: '🌚',
+  admin: '🪡',
+};
 
 /** Группы персонажей в «Записи ролей» админ-панели */
 export const CLAIM_GROUPS: { key: string; emoji: string; title: string; ids: string[] }[] = [
@@ -104,7 +116,7 @@ export const CLAIM_GROUPS: { key: string; emoji: string; title: string; ids: str
     ids: [
       'maple', 'meow', 'ai_shin', 'urushin', 'sei', 'ryoko', 'jin', 'toko',
       'stronghold', 'ryu', 'klubnichka', 'dancing_doll', 'mr_police', 'botsun',
-      'kobushi', 'grusem', 'kuro', 'sara_father', 'babuyobidu', 'pidori',
+      'kobushi', 'grusem', 'kuro', 'sara_father', 'babuyobidu', 'midori_scarf', 'pidori',
     ],
   },
 ];

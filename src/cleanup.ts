@@ -26,7 +26,10 @@ export async function renderCleanup(
 ): Promise<void> {
   const global = env.GLOBAL_STORE.get(env.GLOBAL_STORE.idFromName('global'));
   const session = await global.getAdminSession(userId);
-  const back: InlineButton[] = [{ text: '⬅️ В терминал', callback_data: 'adm:home' }];
+  const back: InlineButton[] = [
+    { text: '⬅️ Назад', callback_data: 'adm:back' },
+    { text: '🖥 В терминал', callback_data: 'adm:home' },
+  ];
   const show = async (text: string, buttons: InlineButton[][]) => {
     if (msgId) await editMsg(env.BOT_TOKEN, userId, msgId, text, buttons);
     else await sendMsg(env.BOT_TOKEN, userId, text, buttons);
@@ -42,8 +45,9 @@ export async function renderCleanup(
   const week = getWeek(weeksAgo);
   const { members, counts } = await global.getWeekActivity(chatId, week.key);
 
-  // Роли-персонажи, выбранные участниками через бота (запоминаются между играми)
+  // Роли-персонажи, выбранные участниками через бота (включая кастомных)
   const favChars = await global.getFavoriteChars();
+  const customChars = await global.getCustomChars();
 
   let total = 0;
   let passed = 0;
@@ -58,7 +62,7 @@ export async function renderCleanup(
     const count = counts[String(m.id)] || 0;
     const who = m.username ? `@${esc(m.username)}` : esc(m.name.slice(0, 32));
     if (withChar) {
-      const ch = getChar(favChars[String(m.id)]);
+      const ch = getChar(favChars[String(m.id)], customChars);
       return `${ch.emoji} <b>${esc(ch.name)}</b> — ${who}: ${mark(count)}`;
     }
     return `• ${who}: ${mark(count)}`;
@@ -76,11 +80,11 @@ export async function renderCleanup(
 
   const charLines = withChar.map(({ m }) => line(m, true));
   const otherLines = withoutChar.map(({ m }) => line(m, false));
-  const shownChars = charLines.slice(0, 40);
+  const shownChars = charLines.slice(0, 25);
   if (charLines.length > shownChars.length) {
     shownChars.push(`<i>…и ещё ${charLines.length - shownChars.length}</i>`);
   }
-  const shown = otherLines.slice(0, 40);
+  const shown = otherLines.slice(0, 25);
   if (otherLines.length > shown.length) {
     shown.push(`<i>…и ещё ${otherLines.length - shown.length}</i>`);
   }
@@ -132,7 +136,10 @@ export async function renderNorm(env: Env, userId: number, msgId?: number): Prom
         [{ text: '🗑 Убрать норму', callback_data: 'adm:norm_off' }],
       ]
     : [];
-  buttons.push([{ text: '⬅️ В терминал', callback_data: 'adm:home' }]);
+  buttons.push([
+    { text: '⬅️ Назад', callback_data: 'adm:back' },
+    { text: '🖥 В терминал', callback_data: 'adm:home' },
+  ]);
 
   if (msgId) await editMsg(env.BOT_TOKEN, userId, msgId, text, buttons);
   else await sendMsg(env.BOT_TOKEN, userId, text, buttons);
