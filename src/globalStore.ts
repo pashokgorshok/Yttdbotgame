@@ -386,6 +386,17 @@ export class GlobalStoreDO extends DurableObject<Env> {
     return this._getClaimOwner(charId, excludeUserId);
   }
 
+  /**
+   * Окно для авто-починки регистрации вебхука: не чаще раза в 10 минут,
+   * чтобы этим нельзя было спамить Bot API.
+   */
+  async takeWebhookFixSlot(windowMs = 600_000, now = Date.now()): Promise<boolean> {
+    const last = (await this.ctx.storage.get<number>('webhookFixAt')) || 0;
+    if (now - last < windowMs) return false;
+    await this.ctx.storage.put('webhookFixAt', now);
+    return true;
+  }
+
   /** Пишет всем админам в ЛС, возвращает число доставленных сообщений (внутренний вызов) */
   private async _notifyAdmins(text: string, buttons?: { text: string; callback_data: string }[][]): Promise<number> {
     const admins = await this.getAdminList();

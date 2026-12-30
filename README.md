@@ -47,10 +47,24 @@ wrangler secret put ADMIN_IDS
 wrangler secret put ADMIN_PASSWORD
 ```
 
-После деплоя привяжите вебхук:
-`https://<your-worker>.workers.dev/setup?key=<ADMIN_PASSWORD>`.
-Endpoint `/webhook` принимает только запросы с заголовком
+После деплоя привяжите вебхук: откройте в браузере
+`https://<your-worker>.workers.dev/setup?key=<WEBHOOK_SECRET или ADMIN_PASSWORD>` —
+страница покажет URL вебхука, статус `secret_token`, очередь апдейтов и последнюю ошибку Telegram.
+
+Endpoint `/webhook` принимает запросы с заголовком
 `X-Telegram-Bot-Api-Secret-Token`, равным `WEBHOOK_SECRET`.
+
+**Если в логах Worker видны `401` на `POST /webhook`** — значит вебхук был зарегистрирован
+без `secret_token` (например, до появления `WEBHOOK_SECRET`). Лечится двумя способами:
+
+1. открыть `/setup?key=...` ещё раз (бот сам вызовет `setWebhook` с секретом);
+2. ничего не делать: бот распознаёт запросы из сети Telegram (`cf.asOrganization = Telegram Messenger Network`),
+   обрабатывает их и **сам перерегистрирует вебхук** с секретом (не чаще раза в 10 минут).
+   Запросы с других адресов по-прежнему получают `401`.
+
+Если `WEBHOOK_SECRET` вообще не задан, бот работает в режиме «только Telegram»: апдейты
+из сети Telegram принимаются, всё остальное — `401`. Для полной защиты добавьте секрет
+и перепривяжите вебхук.
 
 ## Команды
 

@@ -189,34 +189,72 @@ async function handleReport(
 }
 
 export default {
-  async fetch(request: Request, env: Env): Promise<Response> {
+  async fetch(request: Request, env: Env, ctx?: ExecutionContext): Promise<Response> {
     const url = new URL(request.url);
 
     // Удобная привязка вебхука: https://<worker>.workers.dev/setup?key=<секрет>
     // Секрет берётся из ADMIN_PASSWORD или WEBHOOK_SECRET; WEBHOOK_SECRET обязателен
     if (url.pathname === '/setup') {
-      const key = url.searchParams.get('key') || '';
+      const key = (url.searchParams.get('key') || '').trim();
       const expected = (env.ADMIN_PASSWORD || env.WEBHOOK_SECRET || '').trim();
-      if (!expected || !env.WEBHOOK_SECRET || key.length !== expected.length || key !== expected) {
+      if (!expected || key.length !== expected.length || key !== expected) {
         return new Response('Forbidden', { status: 403 });
       }
       const webhookUrl = `${url.origin}/webhook`;
+      // Если WEBHOOK_SECRET не задан, хотя бы привязываем вебхук — иначе бот молчит совсем
       const res = await tgCall(env.BOT_TOKEN, 'setWebhook', {
         url: webhookUrl,
-        secret_token: env.WEBHOOK_SECRET,
+        ...(env.WEBHOOK_SECRET ? { secret_token: env.WEBHOOK_SECRET } : {}),
         allowed_updates: ['message', 'edited_message', 'callback_query'],
+        drop_pending_updates: false,
       });
-      return Response.json({ ok: res.ok, webhookUrl, description: res.description });
+      const info = await tgCall<{ url?: string; pending_update_count?: number; last_error_message?: string }>(
+        env.BOT_TOKEN,
+        'getWebhookInfo',
+        {}
+      );
+      const okHook = res.ok && info.ok;
+      const html =
+        `<!doctype html><meta charset="utf-8"><title>Webhook</title>` +
+        `<body style="font-family:system-ui;max-width:640px;margin:40px auto;line-height:1.5">` +
+        `<h2>${okHook ? '✅ Вебхук привязан' : '❌ Не удалось привязать вебхук'}</h2>` +
+        `<p><b>URL:</b> <code>${webhookUrl}</code></p>` +
+        `<p><b>secret_token:</b> ${env.WEBHOOK_SECRET ? 'задан (Telegram будет присылать заголовок)' : '❌ НЕ задан — добавьте <code>wrangler secret put WEBHOOK_SECRET</code>'}</p>` +
+        `<p><b>Зарегистрировано в Telegram:</b> <code>${info.result?.url || '—'}</code><br>` +
+        `<b>В очереди апдейтов:</b> ${info.result?.pending_update_count ?? '—'}` +
+        (info.result?.last_error_message ? `<br><b>Последняя ошибка:</b> ${info.result.last_error_message}` : '') +
+        `</p>` +
+        (res.description ? `<p><b>Ответ Telegram:</b> ${res.description}</p>` : '') +
+        `<p>Дальше: откройте бота в ЛС и отправьте <code>/diag</code> → «📨 Тест репорта».</p>` +
+        `</body>`;
+      return new Response(html, { status: okHook ? 200 : 502, headers: { 'Content-Type': 'text/html; charset=utf-8' } });
     }
 
     if (request.method !== 'POST' || url.pathname !== '/webhook') {
       return new Response('YTTD ASUNARO Bot is running.', { status: 200 });
     }
 
-    // Без WEBHOOK_SECRET вебхук не принимаем: иначе апдейты может подделать кто угодно
+    // Секрет вебхука: Telegram передаёт его в заголовке X-Telegram-Bot-Api-Secret-Token.
+    // Заголовка не будет, если вебхук когда-то зарегистрировали без secret_token
+    // (или WEBHOOK_SECRET появился позже регистрации) — тогда все апдейты падали в 401
+    // и бот «молчал». Поэтому: запросы из сети Telegram принимаем и сами чиним вебхук,
+    // а всё остальное — по-прежнему только с правильным секретом.
+    const secret = (env.WEBHOOK_SECRET || '').trim();
     const header = request.headers.get('X-Telegram-Bot-Api-Secret-Token') || '';
-    if (!env.WEBHOOK_SECRET || header.length !== env.WEBHOOK_SECRET.length || header !== env.WEBHOOK_SECRET) {
-      return new Response('Unauthorized', { status: 401 });
+    const authorized = Boolean(secret) && header.length === secret.length && header === secret;
+
+    if (!authorized) {
+      const fromTelegram = (request.cf as { asOrganization?: string } | undefined)?.asOrganization === 'Telegram Messenger Network';
+      if (!fromTelegram) {
+        console.error('Webhook 401: неверный или отсутствующий X-Telegram-Bot-Api-Secret-Token');
+        return new Response('Unauthorized', { status: 401 });
+      }
+      console.error(
+        secret
+          ? 'Webhook без secret_token: запрос от Telegram, перерегистрирую вебхук с секретом'
+          : 'Webhook без секрета: WEBHOOK_SECRET не задан — обрабатываю апдейты только из сети Telegram'
+      );
+      if (secret) await repairWebhook(env, url.origin, ctx);
     }
 
     // Ошибка не должна заставлять Telegram слать один и тот же апдейт по кругу
@@ -229,6 +267,31 @@ export default {
     return new Response('OK', { status: 200 });
   },
 };
+
+/**
+ * Перерегистрирует вебхук с secret_token, если он был настроен без секрета.
+ * Не чаще раза в 10 минут, чтобы этим нельзя было спамить Bot API.
+ */
+async function repairWebhook(env: Env, origin: string, ctx?: ExecutionContext): Promise<void> {
+  const global = env.GLOBAL_STORE.get(env.GLOBAL_STORE.idFromName('global'));
+  try {
+    if (!(await global.takeWebhookFixSlot())) return;
+  } catch (err) {
+    console.error('Webhook repair slot error:', err);
+    return;
+  }
+  const job = tgCall(env.BOT_TOKEN, 'setWebhook', {
+    url: `${origin}/webhook`,
+    secret_token: env.WEBHOOK_SECRET,
+    allowed_updates: ['message', 'edited_message', 'callback_query'],
+    drop_pending_updates: false,
+  }).then((res) => {
+    if (!res.ok) console.error('Webhook repair failed:', res.description);
+    else console.log('Webhook перерегистрирован с secret_token:', `${origin}/webhook`);
+  });
+  if (ctx?.waitUntil) ctx.waitUntil(job);
+  else await job;
+}
 
 async function handleUpdate(env: Env, update: TgUpdate): Promise<void> {
   const global = env.GLOBAL_STORE.get(env.GLOBAL_STORE.idFromName('global'));
@@ -530,7 +593,12 @@ async function handleUpdate(env: Env, update: TgUpdate): Promise<void> {
           ? `🤖 Gemini: ключ задан${env.GEMINI_MODEL ? `, модель ${esc(env.GEMINI_MODEL)}` : ''}`
           : '⚠️ Gemini: ключ не задан'
       );
-      lines.push('', `<i>Если у админа ❌ — он должен один раз нажать /start у бота.</i>`);
+      lines.push(
+        '',
+        `<i>Если у админа ❌ — он должен один раз нажать /start у бота.</i>`,
+        `<i>Если в логах Worker видны 401 на /webhook — вебхук зарегистрирован без secret_token: ` +
+          `откройте в браузере <code>/setup?key=&lt;WEBHOOK_SECRET&gt;</code>.</i>`
+      );
       await sendMsg(env.BOT_TOKEN, user.id, lines.join('\n'), [
         [{ text: '📨 Тест репорта', callback_data: 'diag:report' }],
       ]);
